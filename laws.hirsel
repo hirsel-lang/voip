@@ -24,12 +24,12 @@ fn session(sending: bool) -> srtp.Session {
         (take b, take a)
     }
     let profile: schedule.SrtpProfile = AeadAes128Gcm
-    let outgoing = result.unwrap(schedule.import_srtp(profile, result.unwrap(secret.seal(take send,
-        "srtp_import(send)"))))
-    let incoming = result.unwrap(schedule.import_srtp(profile, result.unwrap(secret.seal(take recv,
-        "srtp_import(receive)"))))
-    result.unwrap(srtp.session_pair(take outgoing, take incoming, profile, srtp.Limits(
-        send_streams: 1, receive_streams: 1, ended_streams: 0)))
+    let outgoing = result.unwrap(
+        schedule.import_srtp(profile, result.unwrap(secret.seal(take send, "srtp_import(send)"))))
+    let incoming = result.unwrap(schedule.import_srtp(profile,
+        result.unwrap(secret.seal(take recv, "srtp_import(receive)"))))
+    result.unwrap(srtp.session_pair(take outgoing, take incoming, profile,
+        srtp.Limits(send_streams: 1, receive_streams: 1, ended_streams: 0)))
 }
 
 fn pcm_buffer(s: voip.Stream) -> Bytes {
@@ -92,8 +92,9 @@ fn encode(f: Foreign[opus.Opus], s: voip.Stream, fec: bool, dred: i32) -> voip.S
         Mono => 32000,
         Stereo => 64000,
     }
-    result.unwrap(voip.sender(f, s, voip.Encode(bitrate: bitrate, packet_loss_percent: 20, fec: fec,
-        dred_frames: dred), session(true)))
+    result.unwrap(voip.sender(f, s,
+        voip.Encode(bitrate: bitrate, packet_loss_percent: 20, fec: fec, dred_frames: dred),
+        session(true)))
 }
 
 fn decode(f: Foreign[opus.Opus], s: voip.Stream, fec: bool, dred: i32, window: u64, min_wait: u64,
@@ -179,7 +180,7 @@ fn burst_loss_and_reorder_use_dred_before_plc(f: Foreign[opus.Opus]) -> Result[(
             _ => false
         })
         let input = signal(i, 0.0, 0.0, true)
-        for hz in[440.0f64, 660.0f64, 880.0f64] {
+        for hz in [440.0f64, 660.0f64, 880.0f64] {
             let reference = power(input, 0, 1, hz)
             let restored = power(pcm, 0, 1, hz)
             assert(float.gt(restored, reference / 100.0))
@@ -326,5 +327,45 @@ fn bounded_window_and_undrained_batch_refuse_without_consuming(f: Foreign[opus.O
         }
     })
     assert(voip.play(mut rx, 1029 * 20000, mut pcm)? == None)
+    Ok(())
+}
+
+@test
+fn headless_capture_and_duplex_playout(audio: Foreign[miniaudio.Audio], clock: Clock) -> Result[(),
+    miniaudio.Error] waits {
+    let s = stream(Stereo)
+    let silence = pcm_buffer(s)
+    let mut sentinel: Bytes = list.new()
+    list.fill(mut sentinel, voip.pcm_bytes(s), 0xa5)
+    let mut captured: Bytes = clone(sentinel)
+    let mut input = result.unwrap(capture.open(audio, s, SAMPLES, true))
+    let capture_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 2000)
+    while !result.unwrap(capture.pull(mut input, mut captured)) {
+        assert(captured == sentinel)
+        assert(host.mono_ns(clock) < capture_deadline)
+        std.clock.sleep_ns(clock, 1000000)
+    }
+    assert(captured == silence)
+    let mut duplex = miniaudio.open_device(audio, Duplex, 2, SAMPLES, true)?
+    let playback = signal(0, 440.0, 660.0, false)
+    assert(miniaudio.push_playback(mut duplex, playback)? == SAMPLES)
+    miniaudio.start_device(mut duplex)?
+    let mut chunk = pcm_buffer(s)
+    let mut played: Bytes = list.new()
+    let playout_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 2000)
+    while list.len(played) < list.len(playback) {
+        let frames = miniaudio.pull_null_consumed(mut duplex, mut chunk)?
+        let chunk_bytes = std.order.min(frames * 8, list.len(playback) - list.len(played))
+        list.append(mut played, list.slice(chunk, 0, chunk_bytes))
+        assert(host.mono_ns(clock) < playout_deadline)
+        if chunk_bytes == 0 {
+            std.clock.sleep_ns(clock, 1000000)
+        }
+    }
+    assert(played == playback)
+    let frames = miniaudio.pull_capture(mut duplex, mut captured)?
+    assert(frames > 0)
+    assert(list.slice(captured, 0, frames * 8) == list.slice(silence, 0, frames * 8))
+    miniaudio.stop_device(mut duplex)?
     Ok(())
 }

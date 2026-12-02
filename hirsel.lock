@@ -11,15 +11,15 @@ edges = ["std@1"]
 [[package]]
 id = "hirsel.ai/miniaudio@1"
 version = "1.0.0"
-root = "sha256:2727a9b7ddb3df272ca648d4ab3e30e3114d9756109b1f10d315e93c6166cbde"
-source = "git:https://github.com/hirsel-lang/miniaudio#f113d908169bc3357d85c947445cf5a6b42b5da3"
+root = "sha256:cd97f6f48fe6c68ff2701290062ea7d6412b9afb03de376cd93642c740b1d62e"
+source = "git:https://github.com/hirsel-lang/miniaudio#144647bcef527d603702b942a282aecdbe3b4dcd"
 edges = ["std@1"]
 
 [[package]]
 id = "hirsel.ai/opus_native@1"
 version = "1.1.0"
 root = "sha256:c680358ea8862d2c344ee2cffbacbc6712097642704813cf7bd58440b3f6c94f"
-source = "git:https://github.com/hirsel-lang/opus#b8fb7f9a13fcf1e323cecead2001897f4fbd9cea"
+source = "git:https://github.com/hirsel-lang/opus#ced4ebbf303cd2402a1776904a6454909797eeba"
 edges = ["std@1"]
 
 [[package]]

@@ -11,7 +11,7 @@ pub opaque type Capture {
 pub type Error = Config | Capacity(Capacity) | Device(miniaudio.Error)
 
 pub fn open(f: Foreign[miniaudio.Audio], stream: voip.Stream, ring_frames: u64,
-    use_null_backend: bool) -> Result[Capture, Error] {
+    use_null_backend: bool) -> Result[Capture, Error] waits {
     let channels = match stream.channels {
         Mono => 1u64,
         Stereo => 2u64,

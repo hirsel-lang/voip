@@ -209,8 +209,8 @@ fn observe(mut rx: Receiver, index: u64, now_us: u64) {
         } else {
             jitter - (jitter - variation) / 16
         }
-        rx.jitter.config.max_wait_us = order.min(rx.config.max_wait_us, int.saturating_add(
-            rx.config.min_wait_us, int.saturating_mul(4, rx.timing.jitter_us)))
+        rx.jitter.config.max_wait_us = order.min(rx.config.max_wait_us,
+            int.saturating_add(rx.config.min_wait_us, int.saturating_mul(4, rx.timing.jitter_us)))
     }
     rx.timing.seen = true
     rx.timing.latest = index

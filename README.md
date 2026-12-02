@@ -35,9 +35,12 @@ frame is recovered using DRED when the following packet covers it, then
 in-band FEC for a single-frame lookback, then PLC. Libopus may perform PLC
 inside the FEC call if the packet has no FEC.
 
-The laws inject PCM and use deterministic simulated arrival times. They need
-the Opus foreign grant and require no audio device.
+The transport laws inject PCM and use simulated arrival times. The capture
+and duplex playout law uses Miniaudio's null backend, so it needs no audio
+hardware. On Linux, running the laws requires the PipeWire client library.
 
 ```sh
-hirsel test . --locked --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus
+hirsel test . --locked \
+  --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus \
+  --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 ```
