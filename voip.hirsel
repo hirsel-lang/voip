@@ -1,0 +1,355 @@
+/// Negotiated parameters for one fixed-duration 48 kHz Opus stream.
+/// The initial SRTP index and corresponding RTP timestamp identify this key epoch.
+pub type Stream {
+    ssrc: u32,
+    payload_type: u8,
+    first_sequence: u16,
+    first_roc: u32,
+    first_timestamp: u32,
+    channels: opus.Channels,
+    frame_samples: u64,
+    packet_bytes: u64
+}
+
+pub type Encode {
+    bitrate: i32,
+    packet_loss_percent: i32,
+    fec: bool,
+    dred_frames: i32
+}
+
+pub type Playout {
+    window: u64,
+    min_wait_us: u64,
+    max_wait_us: u64,
+    fec: bool,
+    dred_frames: i32,
+    complexity: i32
+}
+
+/// Libopus can use PLC internally when a packet carries no in-band FEC.
+pub type Source: key = Received | Dred | FecOrPlc | Concealed
+
+pub type AudioFrame: key {
+    timestamp: u32,
+    source: Source
+}
+
+pub type Error =
+    Config
+    | FrameSize
+    | PacketSize
+    | WrongStream
+    | WrongTimestamp
+    | Clock
+    | Drain
+    | Window
+    | Opus(opus.Error)
+    | Rtp(rtp.header.Error)
+    | RtpWrite(rtp.header.WriteError)
+    | Srtp(srtp.SrtpError)
+    | Framing(media_bits.opus.Error)
+    | Capacity(Capacity)
+
+pub opaque type Sender {
+    stream: Stream,
+    crypto: srtp.Session,
+    encoder: opus.Encoder,
+    payload: Bytes,
+    extensions: rtp.ext.ExtWriter,
+    sequence: u16,
+    timestamp: u32
+}
+
+type Timing {
+    now_us: u64,
+    latest: u64,
+    arrival_us: u64,
+    seen: bool,
+    jitter_us: u64
+}
+
+type Redundancy {
+    decoder: opus.DredDecoder,
+    parsed: opus.Dred,
+    samples: u64
+}
+
+pub opaque type Receiver {
+    stream: Stream,
+    config: Playout,
+    crypto: srtp.Session,
+    decoder: opus.Decoder,
+    dred: Option[Redundancy],
+    jitter: rtp_jitter.jitter.Jitter,
+    timing: Timing,
+    events: List[rtp_jitter.jitter.Event],
+    cursor: u64,
+    missing: u64,
+    next_timestamp: u32
+}
+
+const RTP_HEADER_BYTES: u64 = 12
+
+// Largest authentication tag of the SRTP profiles supported by srtp.
+const TAG_ROOM: u64 = 16
+
+const MIN_PACKET_BYTES: u64 = RTP_HEADER_BYTES + TAG_ROOM + 1
+
+/// Interleaved little-endian float32 PCM bytes in one frame.
+pub fn pcm_bytes(stream: Stream) -> u64 {
+    let channels = match stream.channels {
+        Mono => 1u64,
+        Stereo => 2u64,
+    }
+    int.saturating_mul(stream.frame_samples, 4 * channels)
+}
+
+fn validate(stream: Stream) -> Result[(), Error] {
+    if !opus.is_valid_frame_samples(stream.frame_samples) || stream.payload_type > 127 ||
+        stream.packet_bytes < MIN_PACKET_BYTES || stream.packet_bytes > 65535 {
+        return Error(Config)
+    }
+    Ok(())
+}
+
+pub fn sender(f: Foreign[opus.Opus], stream: Stream, encode: Encode, take security: srtp.Session) ->
+    Result[Sender, Error] {
+    validate(stream)?
+    let mut encoder = opus.encoder(f, stream.channels) ?=> |e| Opus(e)
+    opus.set_bitrate(mut encoder, encode.bitrate) ?=> |e| Opus(e)
+    opus.set_packet_loss_percent(mut encoder, encode.packet_loss_percent) ?=> |e| Opus(e)
+    opus.set_fec(mut encoder, encode.fec) ?=> |e| Opus(e)
+    opus.set_dred_duration(mut encoder, encode.dred_frames) ?=> |e| Opus(e)
+    let mut crypto = take security
+    srtp.send_from(mut crypto, stream.ssrc, stream.first_roc, stream.first_sequence,
+        0) ?=> |take e| Srtp(e)
+    let mut payload: Bytes = list.new()
+    let room = stream.packet_bytes - RTP_HEADER_BYTES - TAG_ROOM
+    list.try_reserve(mut payload, room) ?=> |e| Capacity(e)
+    list.fill(mut payload, room, 0)
+    Ok(Sender(stream: stream, crypto: take crypto, encoder: take encoder, payload: take payload,
+        extensions: rtp.ext.writer(), sequence: stream.first_sequence,
+        timestamp: stream.first_timestamp))
+}
+
+/// Encode one injected frame. Mark the beginning of a talkspurt with `marker`.
+/// If SRTP sealing fails after encoding, the frame has consumed its sequence and timestamp.
+pub fn send(mut tx: Sender, pcm: Bytes, marker: bool) -> Result[Bytes, Error] {
+    if list.len(pcm) != pcm_bytes(tx.stream) {
+        return Error(FrameSize)
+    }
+    let mut packet: Bytes = list.new()
+    list.try_reserve(mut packet, tx.stream.packet_bytes) ?=> |e| Capacity(e)
+    let fields = rtp.header.Fields(marker: marker, pt: tx.stream.payload_type, seq: tx.sequence,
+        ts: tx.timestamp, ssrc: tx.stream.ssrc)
+    rtp.header.write(mut packet, fields, view tx.extensions) ?=> |e| RtpWrite(e)
+    let n = opus.encode_f32(mut tx.encoder, pcm, mut tx.payload) ?=> |e| Opus(e)
+    list.append(mut packet, list.slice(tx.payload, 0, n))
+    tx.sequence = int.truncate((int.widen(tx.sequence) : u32) + 1)
+    tx.timestamp = advance_timestamp(tx.timestamp, tx.stream.frame_samples)
+    let _ = srtp.protect_rtp(mut tx.crypto, mut packet) ?=> |take e| Srtp(e)
+    Ok(take packet)
+}
+
+fn advance_timestamp(timestamp: u32, samples: u64) -> u32 {
+    int.truncate((int.widen(timestamp) : u64) + samples)
+}
+
+fn initial_index(stream: Stream) -> u64 {
+    ((int.widen(stream.first_roc) : u64) << 16) + int.widen(stream.first_sequence)
+}
+
+pub fn receiver(f: Foreign[opus.Opus], stream: Stream, config: Playout,
+    take security: srtp.Session) -> Result[Receiver, Error] {
+    validate(stream)?
+    if config.window == 0 || config.window > srtp.REPLAY_WIDTH || config.min_wait_us >
+        config.max_wait_us || config.dred_frames < 0 || config.dred_frames >
+        opus.DRED_MAX_DURATION_FRAMES {
+        return Error(Config)
+    }
+    let mut decoder = opus.decoder(f, stream.channels) ?=> |e| Opus(e)
+    opus.set_decoder_complexity(mut decoder, config.complexity) ?=> |e| Opus(e)
+    let dred = if config.dred_frames == 0 {
+        None
+    } else {
+        let model = opus.dred_decoder(f) ?=> |e| Opus(e)
+        let parsed = opus.dred(f) ?=> |e| Opus(e)
+        let frames: u32 = int.narrow(config.dred_frames)
+        let samples = 480 * (int.widen(frames) : u64)
+        Some(Redundancy(decoder: take model, parsed: take parsed, samples: samples))
+    }
+    let mut crypto = take security
+    srtp.receive_from(mut crypto, stream.ssrc, stream.first_roc, stream.first_sequence,
+        0) ?=> |take e| Srtp(e)
+    let jitter = rtp_jitter.jitter.new(rtp_jitter.jitter.Config(codec: Opus, window: config.window,
+        max_wait_us: config.min_wait_us))
+    let timing = Timing(now_us: 0, latest: 0, arrival_us: 0, seen: false, jitter_us: 0)
+    let mut events: List[rtp_jitter.jitter.Event] = list.new()
+    list.try_reserve(mut events, config.window) ?=> |e| Capacity(e)
+    Ok(Receiver(stream: stream, config: config, crypto: take crypto, decoder: take decoder,
+        dred: take dred, jitter: take jitter, timing: timing, events: take events, cursor: 0,
+        missing: 0, next_timestamp: stream.first_timestamp))
+}
+
+// RFC 3550 interarrival variation, in microseconds at the fixed 48 kHz cadence.
+// Only forward authenticated packets update the estimate.
+fn observe(mut rx: Receiver, index: u64, now_us: u64) {
+    if rx.timing.seen {
+        if index <= rx.timing.latest {
+            return
+        }
+        let frame_us = rx.stream.frame_samples * 1000000 / opus.SAMPLE_RATE
+        let sent = int.saturating_mul(index - rx.timing.latest, frame_us)
+        let arrived = now_us - rx.timing.arrival_us
+        let variation = order.max(sent, arrived) - order.min(sent, arrived)
+        let jitter = rx.timing.jitter_us
+        rx.timing.jitter_us = if variation >= jitter {
+            jitter + (variation - jitter) / 16
+        } else {
+            jitter - (jitter - variation) / 16
+        }
+        rx.jitter.config.max_wait_us = order.min(rx.config.max_wait_us, int.saturating_add(
+            rx.config.min_wait_us, int.saturating_mul(4, rx.timing.jitter_us)))
+    }
+    rx.timing.seen = true
+    rx.timing.latest = index
+    rx.timing.arrival_us = now_us
+}
+
+/// Current reorder wait for unresolved holes, in microseconds.
+pub fn wait_us(rx: Receiver) -> u64 {
+    rx.jitter.config.max_wait_us
+}
+
+/// Admit one protected datagram. `Drain` and `Window` leave the SRTP replay window untouched.
+/// Drain available frames with `play` before retrying. Time is caller-supplied and monotonic.
+pub fn receive(mut rx: Receiver, take datagram: Bytes, now_us: u64) -> Result[(), Error] {
+    if now_us < rx.timing.now_us {
+        return Error(Clock)
+    }
+    if rx.missing != 0 || rx.cursor < list.len(rx.events) {
+        return Error(Drain)
+    }
+    if list.len(datagram) > rx.stream.packet_bytes {
+        return Error(PacketSize)
+    }
+    let envelope = rtp.header.parse(datagram) ?=> |e| Rtp(e)
+    if envelope.ssrc != rx.stream.ssrc || envelope.pt != rx.stream.payload_type {
+        return Error(WrongStream)
+    }
+    if !rtp_jitter.jitter.window_fits(rx.jitter, envelope.seq) {
+        return Error(Window)
+    }
+    let mut packet = take datagram
+    let opened = srtp.unprotect_rtp(mut rx.crypto, mut packet) ?=> |take e| Srtp(e)
+    let h = rtp.header.parse(packet) ?=> |e| Rtp(e)
+    let samples = (opened.index - initial_index(rx.stream)) * rx.stream.frame_samples
+    if h.ts != advance_timestamp(rx.stream.first_timestamp, samples) {
+        return Error(WrongTimestamp)
+    }
+    let (at, n) = rtp.header.payload(h, packet) ?=> |e| Rtp(e)
+    let payload = list.slice(packet, at, at + n)
+    let framing = media_bits.opus.parse(payload) ?=> |e| Framing(e)
+    if framing.samples_per_frame * framing.frames != rx.stream.frame_samples {
+        return Error(FrameSize)
+    }
+    let mut owned: Bytes = list.new()
+    list.try_reserve(mut owned, n) ?=> |e| Capacity(e)
+    list.append(mut owned, payload)
+    rx.timing.now_us = now_us
+    observe(mut rx, opened.index, now_us)
+    list.truncate(mut rx.events, 0)
+    rx.cursor = 0
+    rtp_jitter.jitter.push(mut rx.jitter, h.seq, h.ts, h.marker, take owned, now_us, mut rx.events)
+    Ok(())
+}
+
+fn missing_audio(mut decoder: opus.Decoder, mut dred: Option[Redundancy], fec: bool, packet: Option[
+    View[Bytes]], offset: u64, samples: u64, mut pcm: Bytes) -> Result[Source, Error] {
+    if let Some(data) = packet {
+        if let Some(mut redundancy) = dred {
+            if offset <= redundancy.samples {
+                if let Ok(span) = opus.dred_parse(redundancy.decoder, mut redundancy.parsed, data,
+                    redundancy.samples) {
+                    if offset <= span.available && offset - samples >= span.end {
+                        let _ = opus.decode_dred_f32(mut decoder, redundancy.parsed, offset,
+                            mut pcm) ?=> |e| Opus(e)
+                        return Ok(Dred)
+                    }
+                }
+            }
+        }
+        if fec && offset == samples {
+            let _ = opus.decode_fec_f32(mut decoder, data, mut pcm) ?=> |e| Opus(e)
+            return Ok(FecOrPlc)
+        }
+    }
+    let _ = opus.decode_view_f32(mut decoder, None, mut pcm) ?=> |e| Opus(e)
+    Ok(Concealed)
+}
+
+fn play_missing(mut rx: Receiver, mut pcm: Bytes) -> Result[AudioFrame, Error] {
+    let timestamp = rx.next_timestamp
+    let samples = rx.stream.frame_samples
+    let after = if rx.cursor < list.len(rx.events) {
+        match rx.events[rx.cursor] {
+            Frame(ts: _, key: _, data: data) => Some(view data),
+            _ => None,
+        }
+    } else {
+        None
+    }
+    let offset = rx.missing * samples
+    rx.missing -= 1
+    rx.next_timestamp = advance_timestamp(timestamp, samples)
+    let source = missing_audio(mut rx.decoder, mut rx.dred, rx.config.fec, after, offset, samples,
+        mut pcm)?
+    Ok(AudioFrame(timestamp: timestamp, source: source))
+}
+
+/// Write at most one frame into a caller-owned PCM buffer. Call again until `None`
+/// to drain the current batch. A quiet stream must still be polled to release holes.
+pub fn play(mut rx: Receiver, now_us: u64, mut pcm: Bytes) -> Result[Option[AudioFrame], Error] {
+    if list.len(pcm) != pcm_bytes(rx.stream) {
+        return Error(FrameSize)
+    }
+    if now_us < rx.timing.now_us {
+        return Error(Clock)
+    }
+    rx.timing.now_us = now_us
+    if rx.missing != 0 {
+        return Ok(Some(play_missing(mut rx, mut pcm)?))
+    }
+    if rx.cursor == list.len(rx.events) {
+        list.truncate(mut rx.events, 0)
+        rx.cursor = 0
+        rtp_jitter.jitter.poll(mut rx.jitter, now_us, mut rx.events)
+    }
+    if rx.cursor == list.len(rx.events) {
+        return Ok(None)
+    }
+    let event = list.set(mut rx.events, rx.cursor, NeedKeyframe)
+    rx.cursor += 1
+    let frame = match take event {
+        Frame(ts: ts, key: _, data: data) => {
+            let timestamp: u32 = int.truncate((int.narrow(ts) : u64))
+            rx.next_timestamp = advance_timestamp(timestamp, rx.stream.frame_samples)
+            let source = match opus.decode_view_f32(mut rx.decoder, Some(view data), mut pcm) {
+                Ok(_) => Received,
+                Error(InvalidPacket) => {
+                    let _ = opus.decode_view_f32(mut rx.decoder, None, mut pcm) ?=> |e| Opus(e)
+                    Concealed
+                },
+                Error(e) => return Error(Opus(e)),
+            }
+            AudioFrame(timestamp: timestamp, source: source)
+        },
+        Gap(lo: lo, hi: hi) => {
+            rx.missing = hi - lo
+            play_missing(mut rx, mut pcm)?
+        },
+        NeedKeyframe => fail("Opus jitter never requests a keyframe")
+    }
+    Ok(Some(frame))
+}

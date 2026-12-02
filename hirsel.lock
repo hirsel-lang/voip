@@ -1,0 +1,60 @@
+# hirsel.lock: written by hirsel; do not edit.
+version = 2
+
+[[package]]
+id = "hirsel.ai/media_bits@1"
+version = "1.0.0"
+root = "sha256:926e1dd457d34e2b71fedf0465b52ecf5756fbd4ebe5b6cee31f9523845e4abd"
+source = "git:https://github.com/hirsel-lang/realtime#106520de3018dbf66b2feb4b6aeb57cb4d87915a/media_bits"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/miniaudio@1"
+version = "1.0.0"
+root = "sha256:2727a9b7ddb3df272ca648d4ab3e30e3114d9756109b1f10d315e93c6166cbde"
+source = "git:https://github.com/hirsel-lang/miniaudio#f113d908169bc3357d85c947445cf5a6b42b5da3"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/opus_native@1"
+version = "1.1.0"
+root = "sha256:c680358ea8862d2c344ee2cffbacbc6712097642704813cf7bd58440b3f6c94f"
+source = "git:https://github.com/hirsel-lang/opus#b8fb7f9a13fcf1e323cecead2001897f4fbd9cea"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/rtp@1"
+version = "1.0.0"
+root = "sha256:a8e7e7aed9d296fdbd5fbb6b5d315a8753b318ffd7779ddf20efaac3b1833870"
+source = "git:https://github.com/hirsel-lang/realtime#106520de3018dbf66b2feb4b6aeb57cb4d87915a/rtp"
+edges = ["std@1"]
+
+[[package]]
+id = "hirsel.ai/rtp_jitter@1"
+version = "1.0.0"
+root = "sha256:40d7fb540d302d3b5cd34ce68d9158f4cb93c77c4791b4ba682189e4b254d478"
+source = "git:https://github.com/hirsel-lang/realtime#106520de3018dbf66b2feb4b6aeb57cb4d87915a/rtp_jitter"
+edges = ["hirsel.ai/media_bits@1", "hirsel.ai/rtp@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/srtp@1"
+version = "1.0.0"
+root = "sha256:94b4ab37ad0e685b2ea934128c864cb63944767822cb9624483c7aca4b3f5e31"
+source = "git:https://github.com/hirsel-lang/realtime#106520de3018dbf66b2feb4b6aeb57cb4d87915a/srtp"
+edges = ["hirsel.ai/rtp@1", "replay@1", "std@1"]
+
+[[package]]
+id = "hirsel.ai/voip@1"
+version = "1.0.0"
+source = "member:."
+edges = ["hirsel.ai/media_bits@1", "hirsel.ai/miniaudio@1", "hirsel.ai/opus_native@1", "hirsel.ai/rtp@1", "hirsel.ai/rtp_jitter@1", "hirsel.ai/srtp@1", "std@1"]
+
+[[package]]
+id = "replay@1"
+source = "toolchain"
+edges = ["std@1"]
+
+[[package]]
+id = "std@1"
+source = "toolchain"
+edges = []

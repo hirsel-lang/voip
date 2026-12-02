@@ -1,0 +1,52 @@
+/// A Miniaudio device with one frame of PCM staging. Device I/O is independent
+/// of the sender and can be replaced by any source of interleaved float32 PCM.
+pub opaque type Capture {
+    device: miniaudio.Device,
+    frame_bytes: u64,
+    stride: u64,
+    pcm: Bytes,
+    scratch: Bytes
+}
+
+pub type Error = Config | Capacity(Capacity) | Device(miniaudio.Error)
+
+pub fn open(f: Foreign[miniaudio.Audio], stream: voip.Stream, ring_frames: u64,
+    use_null_backend: bool) -> Result[Capture, Error] {
+    let channels = match stream.channels {
+        Mono => 1u64,
+        Stereo => 2u64,
+    }
+    if !opus.is_valid_frame_samples(stream.frame_samples) || ring_frames < stream.frame_samples ||
+        ring_frames > 0xffffffff {
+        return Error(Config)
+    }
+    let frame_bytes = voip.pcm_bytes(stream)
+    let mut pcm: Bytes = list.new()
+    let mut scratch: Bytes = list.new()
+    list.try_reserve(mut pcm, frame_bytes) ?=> |e| Capacity(e)
+    list.try_reserve(mut scratch, frame_bytes) ?=> |e| Capacity(e)
+    let mut device = miniaudio.open_device(f, Capture, channels, ring_frames,
+        use_null_backend) ?=> |e| Device(e)
+    miniaudio.start_device(mut device) ?=> |e| Device(e)
+    Ok(Capture(device: take device, frame_bytes: frame_bytes, stride: channels * 4, pcm: take pcm,
+        scratch: take scratch))
+}
+
+/// Pull one frame into a caller-owned buffer. Short device reads remain staged
+/// until a complete frame is available.
+pub fn pull(mut capture: Capture, mut out: Bytes) -> Result[bool, Error] {
+    if list.len(out) != capture.frame_bytes {
+        return Error(Config)
+    }
+    list.truncate(mut capture.scratch, 0)
+    list.fill(mut capture.scratch, capture.frame_bytes - list.len(capture.pcm), 0)
+    let frames = miniaudio.pull_capture(mut capture.device, mut capture.scratch) ?=> |e| Device(e)
+    list.append(mut capture.pcm, list.slice(capture.scratch, 0, frames * capture.stride))
+    if list.len(capture.pcm) != capture.frame_bytes {
+        return Ok(false)
+    }
+    list.truncate(mut out, 0)
+    list.append(mut out, capture.pcm)
+    list.truncate(mut capture.pcm, 0)
+    Ok(true)
+}
