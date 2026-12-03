@@ -16,10 +16,10 @@ source = "git:https://github.com/hirsel-lang/miniaudio#144647bcef527d603702b942a
 edges = ["std@1"]
 
 [[package]]
-id = "hirsel.ai/opus_native@1"
-version = "1.1.0"
-root = "sha256:c680358ea8862d2c344ee2cffbacbc6712097642704813cf7bd58440b3f6c94f"
-source = "git:https://github.com/hirsel-lang/opus#ced4ebbf303cd2402a1776904a6454909797eeba"
+id = "hirsel.ai/opus_dnn@1"
+version = "1.0.0"
+root = "sha256:6945eb5fec6b80c0dc3f5b7ad38f42ff561c93596b461167fd9e2966c03f2472"
+source = "git:https://github.com/hirsel-lang/opus#0f6ff4df3e1f94c1e231243242bbf4a526d11c1d/opus_dnn"
 edges = ["std@1"]
 
 [[package]]
@@ -47,7 +47,7 @@ edges = ["hirsel.ai/rtp@1", "replay@1", "std@1"]
 id = "hirsel.ai/voip@1"
 version = "1.0.0"
 source = "member:."
-edges = ["hirsel.ai/media_bits@1", "hirsel.ai/miniaudio@1", "hirsel.ai/opus_native@1", "hirsel.ai/rtp@1", "hirsel.ai/rtp_jitter@1", "hirsel.ai/srtp@1", "std@1"]
+edges = ["hirsel.ai/media_bits@1", "hirsel.ai/miniaudio@1", "hirsel.ai/opus_dnn@1", "hirsel.ai/rtp@1", "hirsel.ai/rtp_jitter@1", "hirsel.ai/srtp@1", "std@1"]
 
 [[package]]
 id = "replay@1"

@@ -69,7 +69,6 @@ jobs:
           hirsel audit . --frozen
           for backend in cranelift llvm; do
             hirsel test . --locked --backend "$backend" -j 2 --test-timeout 300 \
-              --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus \
               --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
           done
           hirsel pack . --frozen -o "$RUNNER_TEMP/voip.hpkg"

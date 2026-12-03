@@ -41,6 +41,5 @@ hardware. On Linux, running the laws requires the PipeWire client library.
 
 ```sh
 hirsel test . --locked \
-  --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus \
   --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 ```

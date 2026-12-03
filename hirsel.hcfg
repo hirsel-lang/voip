@@ -2,7 +2,8 @@ pkg_v1.Package(
     name: "hirsel.ai/voip",
     version: "1.0.0",
     min_hirsel: "0.4.4",
-    description: Some("Bounded real-time Opus and SRTP audio pipeline with adaptive jitter playout."),
+    description: Some(
+        "Bounded real-time Opus and SRTP audio pipeline with adaptive jitter playout."),
     charge: ChargeV1,
     sources: [("voip.hirsel", "voip"), ("capture.hirsel", "capture")],
     dependencies: [("media_bits", Published(package: "hirsel.ai/media_bits", major: 1,
@@ -13,11 +14,11 @@ pkg_v1.Package(
         root: "sha256:cd97f6f48fe6c68ff2701290062ea7d6412b9afb03de376cd93642c740b1d62e",
         locator: Git(url: "https://github.com/hirsel-lang/miniaudio",
         rev: "144647bcef527d603702b942a282aecdbe3b4dcd", reference: None, dir: None), authority: [
-        Foreign])), ("opus", Published(package: "hirsel.ai/opus_native", major: 1,
-        root: "sha256:c680358ea8862d2c344ee2cffbacbc6712097642704813cf7bd58440b3f6c94f",
+        Foreign])), ("opus", Published(package: "hirsel.ai/opus_dnn", major: 1,
+        root: "sha256:6945eb5fec6b80c0dc3f5b7ad38f42ff561c93596b461167fd9e2966c03f2472",
         locator: Git(url: "https://github.com/hirsel-lang/opus",
-        rev: "ced4ebbf303cd2402a1776904a6454909797eeba", reference: None, dir: None), authority: [
-        Foreign])), ("rtp", Published(package: "hirsel.ai/rtp", major: 1,
+        rev: "0f6ff4df3e1f94c1e231243242bbf4a526d11c1d", reference: None, dir: Some("opus_dnn")),
+        authority: [])), ("rtp", Published(package: "hirsel.ai/rtp", major: 1,
         root: "sha256:a8e7e7aed9d296fdbd5fbb6b5d315a8753b318ffd7779ddf20efaac3b1833870",
         locator: Git(url: "https://github.com/hirsel-lang/realtime",
         rev: "106520de3018dbf66b2feb4b6aeb57cb4d87915a", reference: None, dir: Some("rtp")),
@@ -33,8 +34,8 @@ pkg_v1.Package(
     tests: Some(Tests(
         sources: [("laws.hirsel", "laws")],
         root_limit: Some(134217728),
-        grants: [Clock, Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"),
-            Foreign("hirsel.ai/opus_native@1/opus_native/Opus")],
+        grants: [Clock, Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"), Foreign(
+            "hirsel.ai/opus_dnn@1/opus_dnn/Opus")],
         runs: [],
     )),
 )
