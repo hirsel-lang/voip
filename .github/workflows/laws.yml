@@ -43,7 +43,10 @@ jobs:
       - name: Install the PipeWire client library
         if: runner.os == 'Linux'
         run: sudo apt-get install -y libpipewire-0.3-0t64
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
+        if: runner.os == 'Linux'
       - name: Install the pinned Hirsel toolchain
+        if: runner.os == 'macOS'
         env:
           TARGET: ${{ matrix.target }}
           SHA256: ${{ matrix.sha256 }}
