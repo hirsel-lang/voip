@@ -1,55 +1,44 @@
 name: Package laws
-
 on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: '25 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: laws-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
-
-env:
-  HIRSEL_VERSION: v0.4.2-pre
-  HIRSEL_JOBS: '2'
-
 jobs:
-  released-toolchain:
-    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
-    with:
-      package-allow: '{".":"Foreign"}'
-
   laws:
-    name: Laws (${{ matrix.target }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            sha256: 13c8f8901449d49c1cb628b9911444247d2eb418ab15bc5c08c4446557246272
-          - runner: macos-26
-            target: aarch64-apple-darwin
-            sha256: 8ef8badb87fcbd9a9ce2cd600b29cd62647de96be5b6a88982ff2080cb35c188
-    runs-on: ${{ matrix.runner }}
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@c80739d56db14466115377517ea348059ed8fb93
+    with:
+      tests: . --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
+      allow: '{".":"Foreign"}'
+      setup: sudo apt-get install -y libpipewire-0.3-0t64
+      checks: hirsel pack . --frozen -o "$RUNNER_TEMP/voip.hpkg"
+
+  darwin:
+    # Darwin keeps its pinned release until a qualified release ships a Darwin asset (G-49).
+    name: Laws (aarch64-apple-darwin)
+    runs-on: macos-26
     timeout-minutes: 30
+    env:
+      HIRSEL_VERSION: v0.4.2-pre
+      HIRSEL_JOBS: '2'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install the PipeWire client library
-        if: runner.os == 'Linux'
-        run: sudo apt-get install -y libpipewire-0.3-0t64
-      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
-        if: runner.os == 'Linux'
       - name: Install the pinned Hirsel toolchain
-        if: runner.os == 'macOS'
         env:
-          TARGET: ${{ matrix.target }}
-          SHA256: ${{ matrix.sha256 }}
+          TARGET: aarch64-apple-darwin
+          SHA256: 8ef8badb87fcbd9a9ce2cd600b29cd62647de96be5b6a88982ff2080cb35c188
         run: |
           set -eu
           name="hirsel-$HIRSEL_VERSION-$TARGET.tar.gz"
