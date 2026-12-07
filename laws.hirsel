@@ -5,8 +5,16 @@ const WAIT: u64 = 30000
 const TAU: f64 = 6.283185307179586
 
 fn stream(channels: opus.Channels) -> voip.Stream {
-    voip.Stream(ssrc: 0xef012345, payload_type: 113, first_sequence: 65531, first_roc: 3,
-        first_timestamp: 0xfffff8b1, channels: channels, frame_samples: SAMPLES, packet_bytes: 1200)
+    voip.Stream(
+        ssrc: 0xef012345,
+        payload_type: 113,
+        first_sequence: 65531,
+        first_roc: 3,
+        first_timestamp: 0xfffff8b1,
+        channels: channels,
+        frame_samples: SAMPLES,
+        packet_bytes: 1200,
+    )
 }
 
 fn timestamp(i: u64) -> u32 {
@@ -24,12 +32,23 @@ fn session(sending: bool) -> srtp.Session {
         (take b, take a)
     }
     let profile: schedule.SrtpProfile = AeadAes128Gcm
-    let outgoing = result.unwrap(
-        schedule.import_srtp(profile, result.unwrap(secret.seal(take send, "srtp_import(send)"))))
-    let incoming = result.unwrap(schedule.import_srtp(profile,
-        result.unwrap(secret.seal(take recv, "srtp_import(receive)"))))
-    result.unwrap(srtp.session_pair(take outgoing, take incoming, profile,
-        srtp.Limits(send_streams: 1, receive_streams: 1, ended_streams: 0)))
+    let outgoing = result
+        .unwrap(schedule.import_srtp(
+        profile,
+        result.unwrap(secret.seal(take send, "srtp_import(send)")),
+    ))
+    let incoming = result
+        .unwrap(schedule.import_srtp(
+        profile,
+        result.unwrap(secret.seal(take recv, "srtp_import(receive)")),
+    ))
+    result
+        .unwrap(srtp.session_pair(
+        take outgoing,
+        take incoming,
+        profile,
+        srtp.Limits(send_streams: 1, receive_streams: 1, ended_streams: 0),
+    ))
 }
 
 fn pcm_buffer(s: voip.Stream) -> Bytes {
@@ -92,15 +111,38 @@ fn encode(f: Foreign[opus.Opus], s: voip.Stream, fec: bool, dred: i32) -> voip.S
         Mono => 32000,
         Stereo => 64000,
     }
-    result.unwrap(voip.sender(f, s,
+    result
+        .unwrap(voip.sender(
+        f,
+        s,
         voip.Encode(bitrate: bitrate, packet_loss_percent: 20, fec: fec, dred_frames: dred),
-        session(true)))
+        session(true),
+    ))
 }
 
-fn decode(f: Foreign[opus.Opus], s: voip.Stream, fec: bool, dred: i32, window: u64, min_wait: u64,
-    max_wait: u64) -> voip.Receiver {
-    result.unwrap(voip.receiver(f, s, voip.Playout(window: window, min_wait_us: min_wait,
-        max_wait_us: max_wait, fec: fec, dred_frames: dred, complexity: 0), session(false)))
+fn decode(
+    f: Foreign[opus.Opus],
+    s: voip.Stream,
+    fec: bool,
+    dred: i32,
+    window: u64,
+    min_wait: u64,
+    max_wait: u64,
+) -> voip.Receiver {
+    result
+        .unwrap(voip.receiver(
+        f,
+        s,
+        voip.Playout(
+            window: window,
+            min_wait_us: min_wait,
+            max_wait_us: max_wait,
+            fec: fec,
+            dred_frames: dred,
+            complexity: 0,
+        ),
+        session(false),
+    ))
 }
 
 @test
@@ -115,11 +157,14 @@ fn stereo_tones_cross_rtp_and_srtp_rollover(f: Foreign[opus.Opus]) -> Result[(),
         let seq: u16 = list.word_be(wire, 2)
         let ts: u32 = list.word_be(wire, 4)
         assert(seq == (int.truncate(65531 + i) : u16) && ts == timestamp(i))
-        assert(wire[1] == if i == 0 {
-            241u8
-        } else {
-            113u8
-        })
+        assert(
+            wire[1]
+                == if i == 0 {
+                    241u8
+                } else {
+                    113u8
+                },
+        )
         assert(list.len(wire) * 4 < voip.pcm_bytes(s))
         let now = i * 20000 + std.sim.world.pick(mut plan, 8000)
         voip.receive(mut rx, take wire, now)?
@@ -127,10 +172,12 @@ fn stereo_tones_cross_rtp_and_srtp_rollover(f: Foreign[opus.Opus]) -> Result[(),
             assert(voip.play(mut rx, now + 3999, mut pcm)? == None)
         }
         let frame = next(mut rx, now + 10000, mut pcm, i)
-        assert(match frame.source {
-            Received => true,
-            _ => false
-        })
+        assert(
+            match frame.source {
+                Received => true,
+                _ => false
+            },
+        )
         if i >= 4 {
             let left = power(pcm, 0, 2, 440.0)
             let right = power(pcm, 1, 2, 660.0)
@@ -175,10 +222,12 @@ fn burst_loss_and_reorder_use_dred_before_plc(f: Foreign[opus.Opus]) -> Result[(
     for i in 10u64 .. 15 {
         let a = next(mut recovered, now + WAIT, mut pcm, i)
         let b = next(mut blind, now + WAIT, mut pcm_blind, i)
-        assert(match (a.source, b.source) {
-            (Dred, Concealed) => true,
-            _ => false
-        })
+        assert(
+            match (a.source, b.source) {
+                (Dred, Concealed) => true,
+                _ => false
+            },
+        )
         let input = signal(i, 0.0, 0.0, true)
         for hz in [440.0f64, 660.0f64, 880.0f64] {
             let reference = power(input, 0, 1, hz)
@@ -193,18 +242,21 @@ fn burst_loss_and_reorder_use_dred_before_plc(f: Foreign[opus.Opus]) -> Result[(
     assert(float.lt(error, blind_error))
     for i in 15u64 .. 17 {
         let frame = next(mut recovered, now + WAIT, mut pcm, i)
-        assert(match frame.source {
-            Received => true,
-            _ => false
-        })
+        assert(
+            match frame.source {
+                Received => true,
+                _ => false
+            },
+        )
     }
     assert(voip.play(mut recovered, now + WAIT, mut pcm)? == None)
     Ok(())
 }
 
 @test
-fn fec_recovers_the_missing_tone_not_its_neighbors(f: Foreign[opus.Opus]) -> Result[(),
-    voip.Error] {
+fn fec_recovers_the_missing_tone_not_its_neighbors(
+    f: Foreign[opus.Opus],
+) -> Result[(), voip.Error] {
     let s = stream(Mono)
     let mut tx = encode(f, s, true, 0)
     let mut rx = decode(f, s, true, 0, 8, WAIT, WAIT)
@@ -225,10 +277,12 @@ fn fec_recovers_the_missing_tone_not_its_neighbors(f: Foreign[opus.Opus]) -> Res
     voip.receive(mut rx, take p, 360000)?
     let recovered = next(mut rx, 390000, mut pcm, 5)
     let _ = next(mut blind, 390000, mut pcm_blind, 5)
-    assert(match recovered.source {
-        FecOrPlc => true,
-        _ => false
-    })
+    assert(
+        match recovered.source {
+            FecOrPlc => true,
+            _ => false
+        },
+    )
     let restored = power(pcm, 0, 1, 660.0)
     assert(float.gt(restored, power(pcm, 0, 1, 440.0)))
     assert(float.gt(restored, power(pcm, 0, 1, 880.0)))
@@ -247,27 +301,35 @@ fn tampering_cannot_poison_replay_or_playout(f: Foreign[opus.Opus]) -> Result[()
     let p = voip.send(mut tx, signal(0, 440.0, 0.0, false), true)?
     let mut tampered = copy_packet(p)
     tampered[12] = tampered[12] ^ 1
-    assert(match voip.receive(mut rx, take tampered, 0) {
-        Error(Srtp(Discarded(Tampered))) => true,
-        _ => false
-    })
+    assert(
+        match voip.receive(mut rx, take tampered, 0) {
+            Error(Srtp(Discarded(Tampered))) => true,
+            _ => false
+        },
+    )
     let mut header = copy_packet(p)
     header[7] = header[7] ^ 1
-    assert(match voip.receive(mut rx, take header, 0) {
-        Error(Srtp(Discarded(Tampered))) => true,
-        _ => false
-    })
+    assert(
+        match voip.receive(mut rx, take header, 0) {
+            Error(Srtp(Discarded(Tampered))) => true,
+            _ => false
+        },
+    )
     assert(voip.play(mut rx, 0, mut pcm)? == None)
     voip.receive(mut rx, copy_packet(p), 0)?
     let a = next(mut rx, 0, mut pcm, 0)
-    assert(match a.source {
-        Received => true,
-        _ => false
-    })
-    assert(match voip.receive(mut rx, take p, 1) {
-        Error(Srtp(Discarded(Replayed))) => true,
-        _ => false
-    })
+    assert(
+        match a.source {
+            Received => true,
+            _ => false
+        },
+    )
+    assert(
+        match voip.receive(mut rx, take p, 1) {
+            Error(Srtp(Discarded(Replayed))) => true,
+            _ => false
+        },
+    )
     let p2 = voip.send(mut tx, signal(1, 440.0, 0.0, false), false)?
     voip.receive(mut rx, take p2, 20000)?
     let _ = next(mut rx, 20000, mut pcm, 1)
@@ -276,8 +338,9 @@ fn tampering_cannot_poison_replay_or_playout(f: Foreign[opus.Opus]) -> Result[()
 }
 
 @test
-fn bounded_window_and_undrained_batch_refuse_without_consuming(f: Foreign[opus.Opus]) -> Result[(),
-    voip.Error] {
+fn bounded_window_and_undrained_batch_refuse_without_consuming(
+    f: Foreign[opus.Opus],
+) -> Result[(), voip.Error] {
     let s = stream(Mono)
     let mut tx = encode(f, s, false, 0)
     let mut rx = decode(f, s, false, 0, 4, WAIT, WAIT)
@@ -289,50 +352,64 @@ fn bounded_window_and_undrained_batch_refuse_without_consuming(f: Foreign[opus.O
     }
     let mut oversize: Bytes = list.new()
     list.fill(mut oversize, s.packet_bytes + 1, 0)
-    assert(match voip.receive(mut rx, take oversize, 0) {
-        Error(PacketSize) => true,
-        _ => false
-    })
+    assert(
+        match voip.receive(mut rx, take oversize, 0) {
+            Error(PacketSize) => true,
+            _ => false
+        },
+    )
     voip.receive(mut rx, copy_packet(packets[0]), 0)?
     let _ = next(mut rx, WAIT, mut pcm, 0)
-    assert(match voip.receive(mut rx, copy_packet(packets[5]), WAIT) {
-        Error(Window) => true,
-        _ => false
-    })
+    assert(
+        match voip.receive(mut rx, copy_packet(packets[5]), WAIT) {
+            Error(Window) => true,
+            _ => false
+        },
+    )
     voip.receive(mut rx, copy_packet(packets[1]), WAIT)?
-    assert(match voip.receive(mut rx, copy_packet(packets[2]), WAIT) {
-        Error(Drain) => true,
-        _ => false
-    })
+    assert(
+        match voip.receive(mut rx, copy_packet(packets[2]), WAIT) {
+            Error(Drain) => true,
+            _ => false
+        },
+    )
     let _ = next(mut rx, WAIT, mut pcm, 1)
     for i in 2u64 .. 6 {
         voip.receive(mut rx, copy_packet(packets[i]), WAIT)?
         let frame = next(mut rx, WAIT, mut pcm, i)
-        assert(match frame.source {
-            Received => true,
-            _ => false
-        })
+        assert(
+            match frame.source {
+                Received => true,
+                _ => false
+            },
+        )
     }
     // A long-running stream reclaims consumed positions and ready events.
-    result.unwrap(bound bytes 32768 {
-        for i in 6u64 .. 1030 {
-            let p = voip.send(mut tx, input, false)?
-            let t = i * 20000
-            voip.receive(mut rx, take p, t)?
-            let frame = next(mut rx, t, mut pcm, i)
-            assert(match frame.source {
-                Received => true,
-                _ => false,
-            })
-        }
-    })
+    result.unwrap(
+        bound bytes 32768 {
+            for i in 6u64 .. 1030 {
+                let p = voip.send(mut tx, input, false)?
+                let t = i * 20000
+                voip.receive(mut rx, take p, t)?
+                let frame = next(mut rx, t, mut pcm, i)
+                assert(
+                    match frame.source {
+                        Received => true,
+                        _ => false,
+                    },
+                )
+            }
+        },
+    )
     assert(voip.play(mut rx, 1029 * 20000, mut pcm)? == None)
     Ok(())
 }
 
 @test
-fn headless_capture_and_duplex_playout(audio: Foreign[miniaudio.Audio], clock: Clock) -> Result[(),
-    miniaudio.Error] waits {
+fn headless_capture_and_duplex_playout(
+    audio: Foreign[miniaudio.Audio],
+    clock: Clock,
+) -> Result[(), miniaudio.Error] waits {
     let s = stream(Stereo)
     let silence = pcm_buffer(s)
     let mut sentinel: Bytes = list.new()

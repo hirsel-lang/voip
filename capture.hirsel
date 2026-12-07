@@ -10,14 +10,19 @@ pub opaque type Capture {
 
 pub type Error = Config | Capacity(Capacity) | Device(miniaudio.Error)
 
-pub fn open(f: Foreign[miniaudio.Audio], stream: voip.Stream, ring_frames: u64,
-    use_null_backend: bool) -> Result[Capture, Error] waits {
+pub fn open(
+    f: Foreign[miniaudio.Audio],
+    stream: voip.Stream,
+    ring_frames: u64,
+    use_null_backend: bool,
+) -> Result[Capture, Error] waits {
     let channels = match stream.channels {
         Mono => 1u64,
         Stereo => 2u64,
     }
-    if !opus.is_valid_frame_samples(stream.frame_samples) || ring_frames < stream.frame_samples ||
-        ring_frames > 0xffffffff {
+    if !opus.is_valid_frame_samples(stream.frame_samples)
+        || ring_frames < stream.frame_samples
+        || ring_frames > 0xffffffff {
         return Error(Config)
     }
     let frame_bytes = voip.pcm_bytes(stream)
@@ -25,11 +30,16 @@ pub fn open(f: Foreign[miniaudio.Audio], stream: voip.Stream, ring_frames: u64,
     let mut scratch: Bytes = list.new()
     list.try_reserve(mut pcm, frame_bytes) ?=> |e| Capacity(e)
     list.try_reserve(mut scratch, frame_bytes) ?=> |e| Capacity(e)
-    let mut device = miniaudio.open_device(f, Capture, channels, ring_frames,
-        use_null_backend) ?=> |e| Device(e)
+    let mut device = miniaudio.open_device(f, Capture, channels, ring_frames, use_null_backend)
+        ?=> |e| Device(e)
     miniaudio.start_device(mut device) ?=> |e| Device(e)
-    Ok(Capture(device: take device, frame_bytes: frame_bytes, stride: channels * 4, pcm: take pcm,
-        scratch: take scratch))
+    Ok(Capture(
+        device: take device,
+        frame_bytes: frame_bytes,
+        stride: channels * 4,
+        pcm: take pcm,
+        scratch: take scratch,
+    ))
 }
 
 /// Pull one frame into a caller-owned buffer. Short device reads remain staged
