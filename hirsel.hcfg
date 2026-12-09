@@ -1,7 +1,7 @@
 pkg_v1.Package(
     name: "hirsel.ai/voip",
-    version: "1.0.0",
-    min_hirsel: "0.4.4",
+    version: "1.0.1",
+    min_hirsel: "0.5.0",
     description: Some(
         "Bounded real-time Opus and SRTP audio pipeline with adaptive jitter playout.",
     ),
@@ -13,11 +13,11 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/media_bits",
                 major: 1,
-                root: "sha256:6cbef8bf62ec33a61f10c47ff6af3cd7796ca5a40a4a02dcc47570ddceef705f",
+                root: "sha256:69d7d4c6559906f39e0970daf34512acc46fb6a3c5fd1d7c78a68665228ca44a",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/realtime",
-                    rev: "4eed5d86110a1acbb0f5fc4a0dd0f3a4285564ce",
-                    reference: None,
+                    rev: "949fe7549dd440ca6a1fb8a5e1a8e64479e7cb7f",
+                    reference: Some("refs/heads/main"),
                     dir: Some("media_bits"),
                 ),
                 authority: [],
@@ -28,8 +28,13 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/miniaudio",
                 major: 1,
-                root: "sha256:6d0e2d7a98745188bb1c761025c420080e749877b51bdc05b390987de4b8db9d",
-                locator: Registry("https://pkg.hirsel.ai"),
+                root: "sha256:86a513cb884ac9fe9c35d362e26c8e9eca256ac9c46a90a46b1ea7cd66476c29",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/miniaudio",
+                    rev: "9c3bc719e476802baa6012c657bffa4441989db1",
+                    reference: Some("refs/heads/main"),
+                    dir: None,
+                ),
                 authority: [Foreign],
             ),
         ),
@@ -38,8 +43,13 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/opus_dnn",
                 major: 1,
-                root: "sha256:6b8e765a903d48cae4195d5ce73e3b1640f47f97bfa9e4acf5f6b60f605973ae",
-                locator: Registry("https://pkg.hirsel.ai"),
+                root: "sha256:0462c0fdc9ba268748d8107421390d8094f63ee14dddd4dd03be57782cc366cf",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/opus",
+                    rev: "6d5d18ad4302e5ecc6b479efec59de55145d887d",
+                    reference: Some("refs/heads/main"),
+                    dir: Some("opus_dnn"),
+                ),
                 authority: [],
             ),
         ),
@@ -48,11 +58,11 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/rtp",
                 major: 1,
-                root: "sha256:df577ce371935693904372a7874378bbc5b05f024e59376dde5ba4843c13c5c4",
+                root: "sha256:c71104669bdbf174fe425bb6815a818db3c90b114a2b36c9d913429913442021",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/realtime",
-                    rev: "4eed5d86110a1acbb0f5fc4a0dd0f3a4285564ce",
-                    reference: None,
+                    rev: "949fe7549dd440ca6a1fb8a5e1a8e64479e7cb7f",
+                    reference: Some("refs/heads/main"),
                     dir: Some("rtp"),
                 ),
                 authority: [],
@@ -63,11 +73,11 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/rtp_jitter",
                 major: 1,
-                root: "sha256:93a216d94ed5520e8a34208febe50c48ea43e86928b5e147165787d2e37f05df",
+                root: "sha256:518c51bc75db2389d69cde5e777570768cf8f21c9757a95ad7cf28ec31419a52",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/realtime",
-                    rev: "4eed5d86110a1acbb0f5fc4a0dd0f3a4285564ce",
-                    reference: None,
+                    rev: "949fe7549dd440ca6a1fb8a5e1a8e64479e7cb7f",
+                    reference: Some("refs/heads/main"),
                     dir: Some("rtp_jitter"),
                 ),
                 authority: [],
@@ -78,11 +88,11 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/srtp",
                 major: 1,
-                root: "sha256:501b04e439d0842ba2b68ec6ccaa26b4f14e3e5956ec796f2e8eac7efe8a0ede",
+                root: "sha256:2dfc28f432beaaf40903c6f92302ee522df738dd826c033af762901e442dc1d2",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/realtime",
-                    rev: "4eed5d86110a1acbb0f5fc4a0dd0f3a4285564ce",
-                    reference: None,
+                    rev: "949fe7549dd440ca6a1fb8a5e1a8e64479e7cb7f",
+                    reference: Some("refs/heads/main"),
                     dir: Some("srtp"),
                 ),
                 authority: [],
