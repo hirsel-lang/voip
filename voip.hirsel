@@ -1,3 +1,5 @@
+//! Bounded real-time 48 kHz Opus and SRTP voice pipeline with adaptive jitter playout.
+
 /// Negotiated parameters for one fixed-duration 48 kHz Opus stream.
 /// The initial SRTP index and corresponding RTP timestamp identify this key epoch.
 pub type Stream {

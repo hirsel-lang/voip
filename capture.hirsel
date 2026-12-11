@@ -1,3 +1,5 @@
+//! Miniaudio capture and playout device wrapper with fixed-frame PCM staging.
+
 /// A Miniaudio device with one frame of PCM staging. Device I/O is independent
 /// of the sender and can be replaced by any source of interleaved float32 PCM.
 pub opaque type Capture {

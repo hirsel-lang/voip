@@ -1,10 +1,11 @@
 pkg_v1.Package(
     name: "hirsel.ai/voip",
-    version: "1.0.1",
-    min_hirsel: "0.5.0",
+    version: "1.0.2",
+    min_hirsel: "0.5.1",
     description: Some(
         "Bounded real-time Opus and SRTP audio pipeline with adaptive jitter playout.",
     ),
+    topics: Some(["voip", "audio", "opus", "srtp", "realtime"]),
     charge: ChargeV1,
     sources: [("voip.hirsel", "voip"), ("capture.hirsel", "capture")],
     dependencies: [
@@ -28,13 +29,8 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/miniaudio",
                 major: 1,
-                root: "sha256:86a513cb884ac9fe9c35d362e26c8e9eca256ac9c46a90a46b1ea7cd66476c29",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/miniaudio",
-                    rev: "9c3bc719e476802baa6012c657bffa4441989db1",
-                    reference: Some("refs/heads/main"),
-                    dir: None,
-                ),
+                root: "sha256:4fdbd2d4718e3bb7d7b5ff1e00b62ef94b6a8abf60d2c15294a044ec60960efd",
+            locator: Registry("https://pkg.hirsel.ai"),
                 authority: [Foreign],
             ),
         ),
