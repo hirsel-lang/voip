@@ -18,7 +18,7 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@27f46e447df4de5ff3bb2d15158bbc16a187ea60
     with:
-      tests: . --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
+      tests: . --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
       allow: '{".":"Foreign"}'
       setup: sudo apt-get install -y libpipewire-0.3-0t64
       checks: hirsel pack . --frozen -o "$RUNNER_TEMP/voip.hpkg"
