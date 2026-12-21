@@ -40,6 +40,6 @@ and duplex playout law uses Miniaudio's null backend, so it needs no audio
 hardware. On Linux, running the laws requires the PipeWire client library.
 
 ```sh
-hirsel test . --locked \
+hirsel test . --all --locked \
   --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 ```
