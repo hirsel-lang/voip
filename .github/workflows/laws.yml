@@ -16,51 +16,9 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@eeeda9776ad1305c35e17d9a0a47b491930e57c1
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
       tests: . --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
       allow: '{".":"Foreign"}'
       setup: sudo apt-get install -y libpipewire-0.3-0t64
       checks: hirsel pack . --frozen -o "$RUNNER_TEMP/voip.hpkg"
-
-  darwin:
-    # Darwin keeps its pinned release until a qualified release ships a Darwin asset (G-49).
-    name: Laws (aarch64-apple-darwin)
-    runs-on: macos-26
-    timeout-minutes: 30
-    env:
-      HIRSEL_VERSION: v0.4.2-pre
-      HIRSEL_JOBS: '2'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Install the pinned Hirsel toolchain
-        env:
-          TARGET: aarch64-apple-darwin
-          SHA256: 8ef8badb87fcbd9a9ce2cd600b29cd62647de96be5b6a88982ff2080cb35c188
-        run: |
-          set -eu
-          name="hirsel-$HIRSEL_VERSION-$TARGET.tar.gz"
-          archive="$RUNNER_TEMP/$name"
-          prefix="$RUNNER_TEMP/hirsel"
-          curl --proto '=https' --tlsv1.2 -fsSL \
-            "https://github.com/hirsel-lang/hirsel/releases/download/$HIRSEL_VERSION/$name" \
-            -o "$archive"
-          printf '%s  %s\n' "$SHA256" "$archive" | shasum -a 256 -c -
-          mkdir "$prefix"
-          tar -xzf "$archive" -C "$prefix"
-          test -x "$prefix/hirsel"
-          echo "$prefix" >> "$GITHUB_PATH"
-      - name: Format, check, audit, run laws, and pack
-        run: |
-          set -eu
-          hirsel fmt --check .
-          hirsel fetch . --locked
-          hirsel check . --frozen
-          hirsel audit . --frozen
-          for backend in cranelift llvm; do
-            hirsel test . --locked --backend "$backend" -j 2 --test-timeout 300 \
-              --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
-          done
-          hirsel pack . --frozen -o "$RUNNER_TEMP/voip.hpkg"
