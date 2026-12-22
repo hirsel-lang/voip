@@ -21,4 +21,4 @@ jobs:
       tests: . --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
       allow: '{".":"Foreign"}'
       setup: sudo apt-get install -y libpipewire-0.3-0t64
-      checks: hirsel pack . --frozen -o "$RUNNER_TEMP/voip.hpkg"
+      checks: hirsel pack . --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o voip.hpkg
