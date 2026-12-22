@@ -1,114 +1,106 @@
-pkg_v1.Package(
-    name: "hirsel.ai/voip",
-    version: "1.0.2",
-    min_hirsel: "0.6.0",
-    description: Some(
-        "Bounded real-time Opus and SRTP audio pipeline with adaptive jitter playout.",
-    ),
-    topics: Some(["voip", "audio", "opus", "srtp", "realtime"]),
-    charge: ChargeV1,
-    sources: [("voip.hirsel", "voip"), ("capture.hirsel", "capture")],
-    dependencies: [
-        (
-            "media_bits",
-            Published(
-                package: "hirsel.ai/media_bits",
-                major: 1,
-                root: "sha256:9aed8ac41875890d46b7c99fe5aadd288ffff555a2c4ed7b82245f88a30c4a3d",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/realtime",
-                    rev: "ae49e8369adbd83c640e8d71c0fcea38d7fa846b",
-                    reference: Some("refs/heads/main"),
-                    dir: Some("media_bits"),
-                ),
-                authority: [],
-            ),
+pkg_v1.Workspace(
+    members: ["playout"],
+    root_package: Some(Package(
+        name: "hirsel.ai/voip",
+        version: "1.0.2",
+        min_hirsel: "0.6.0",
+        description: Some(
+            "Bounded real-time Opus and SRTP audio pipeline with adaptive jitter playout.",
         ),
-        (
-            "miniaudio",
-            Published(
-                package: "hirsel.ai/miniaudio",
-                major: 1,
-                root: "sha256:ef3b6d91b45a6670a1b32ec2c2f48e8548d7d2e963e3bea1c1cc15c9f1e32dc3",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/miniaudio",
-                    rev: "76c72cb12fdb94290349d9ec34643227c47e5e5f",
-                    reference: Some("refs/heads/main"),
-                    dir: None,
+        topics: Some(["voip", "audio", "opus", "srtp", "realtime"]),
+        charge: ChargeV1,
+        sources: [("voip.hirsel", "voip"), ("capture.hirsel", "capture")],
+        dependencies: [
+            (
+                "media_bits",
+                Published(
+                    package: "hirsel.ai/media_bits",
+                    major: 1,
+                    root: "sha256:9aed8ac41875890d46b7c99fe5aadd288ffff555a2c4ed7b82245f88a30c4a3d",
+                    locator: Git(
+                        url: "https://github.com/hirsel-lang/realtime",
+                        rev: "ae49e8369adbd83c640e8d71c0fcea38d7fa846b",
+                        reference: Some("refs/heads/main"),
+                        dir: Some("media_bits"),
+                    ),
+                    authority: [],
                 ),
-                authority: [Foreign],
             ),
-        ),
-        (
-            "opus",
-            Published(
-                package: "hirsel.ai/opus_dnn",
-                major: 1,
-                root: "sha256:76c17504c1a78dce5101909d1fe0171aa758eb2ad98690b74483e2d7e517901b",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/opus",
-                    rev: "a48e8ca25699c51bca04d11d704555a6e0fd1097",
-                    reference: Some("refs/heads/main"),
-                    dir: Some("opus_dnn"),
+            (
+                "miniaudio",
+                Published(
+                    package: "hirsel.ai/miniaudio",
+                    major: 1,
+                    root: "sha256:ef3b6d91b45a6670a1b32ec2c2f48e8548d7d2e963e3bea1c1cc15c9f1e32dc3",
+                    locator: Git(
+                        url: "https://github.com/hirsel-lang/miniaudio",
+                        rev: "76c72cb12fdb94290349d9ec34643227c47e5e5f",
+                        reference: Some("refs/heads/main"),
+                        dir: None,
+                    ),
+                    authority: [Foreign],
                 ),
-                authority: [Foreign],
             ),
-        ),
-        (
-            "rtp",
-            Published(
-                package: "hirsel.ai/rtp",
-                major: 1,
-                root: "sha256:5dc62a4f52ab7cd0f88cd3fc73a75da7338ad796e9a42ef6d0ddf23557aff912",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/realtime",
-                    rev: "ae49e8369adbd83c640e8d71c0fcea38d7fa846b",
-                    reference: Some("refs/heads/main"),
-                    dir: Some("rtp"),
+            (
+                "opus",
+                Published(
+                    package: "hirsel.ai/opus_dnn",
+                    major: 1,
+                    root: "sha256:76c17504c1a78dce5101909d1fe0171aa758eb2ad98690b74483e2d7e517901b",
+                    locator: Git(
+                        url: "https://github.com/hirsel-lang/opus",
+                        rev: "a48e8ca25699c51bca04d11d704555a6e0fd1097",
+                        reference: Some("refs/heads/main"),
+                        dir: Some("opus_dnn"),
+                    ),
+                    authority: [Foreign],
                 ),
-                authority: [],
             ),
-        ),
-        (
-            "rtp_jitter",
-            Published(
-                package: "hirsel.ai/rtp_jitter",
-                major: 1,
-                root: "sha256:f5f10a9527855903932468c202649744f4143e9961cb9e5d1a7273dc5dd2bb62",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/realtime",
-                    rev: "ae49e8369adbd83c640e8d71c0fcea38d7fa846b",
-                    reference: Some("refs/heads/main"),
-                    dir: Some("rtp_jitter"),
+            (
+                "playout",
+                Path(package: "hirsel.ai/playout", major: 1, path: "playout", authority: []),
+            ),
+            (
+                "rtp",
+                Published(
+                    package: "hirsel.ai/rtp",
+                    major: 1,
+                    root: "sha256:5dc62a4f52ab7cd0f88cd3fc73a75da7338ad796e9a42ef6d0ddf23557aff912",
+                    locator: Git(
+                        url: "https://github.com/hirsel-lang/realtime",
+                        rev: "ae49e8369adbd83c640e8d71c0fcea38d7fa846b",
+                        reference: Some("refs/heads/main"),
+                        dir: Some("rtp"),
+                    ),
+                    authority: [],
                 ),
-                authority: [],
             ),
-        ),
-        (
-            "srtp",
-            Published(
-                package: "hirsel.ai/srtp",
-                major: 1,
-                root: "sha256:e738704be60d8547691374e00da99bc8537c6e02dcab7741abc95704efe611c7",
-                locator: Git(
-                    url: "https://github.com/hirsel-lang/realtime",
-                    rev: "ae49e8369adbd83c640e8d71c0fcea38d7fa846b",
-                    reference: Some("refs/heads/main"),
-                    dir: Some("srtp"),
+            (
+                "srtp",
+                Published(
+                    package: "hirsel.ai/srtp",
+                    major: 1,
+                    root: "sha256:e738704be60d8547691374e00da99bc8537c6e02dcab7741abc95704efe611c7",
+                    locator: Git(
+                        url: "https://github.com/hirsel-lang/realtime",
+                        rev: "ae49e8369adbd83c640e8d71c0fcea38d7fa846b",
+                        reference: Some("refs/heads/main"),
+                        dir: Some("srtp"),
+                    ),
+                    authority: [],
                 ),
-                authority: [],
             ),
-        ),
-        ("std", Toolchain(package: "std", major: 1, authority: [])),
-    ],
-    tests: Some(Tests(
-        sources: [("laws.hirsel", "laws")],
-        root_limit: Some(134217728),
-        grants: [
-            Clock,
-            Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"),
-            Foreign("hirsel.ai/opus_dnn@1/opus_dnn/Opus"),
+            ("std", Toolchain(package: "std", major: 1, authority: [])),
         ],
-        runs: [],
+        tests: Some(Tests(
+            sources: [("laws.hirsel", "laws")],
+            root_limit: Some(134217728),
+            grants: [
+                Clock,
+                Foreign("hirsel.ai/miniaudio@1/miniaudio/Audio"),
+                Foreign("hirsel.ai/opus_dnn@1/opus_dnn/Opus"),
+            ],
+            runs: [],
+        )),
     )),
 )

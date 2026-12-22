@@ -292,6 +292,68 @@ fn fec_recovers_the_missing_tone_not_its_neighbors(
     Ok(())
 }
 
+/// A live receiver must deliver one-byte DTX, conceal a missing one and resume speech.
+@test
+fn a_received_silence_packet_is_not_loss(
+    f: Foreign[opus.Opus],
+    clock: Clock,
+) -> Result[(), voip.Error] {
+    let s = stream(Mono)
+    let mut enc = result.unwrap(opus.encoder(f, Mono))
+    result.unwrap(opus.set_dtx(mut enc, true))
+    result.unwrap(opus.set_bitrate(mut enc, 32000))
+    let mut tx = session(true)
+    result.unwrap(srtp.send_from(mut tx, s.ssrc, s.first_roc, s.first_sequence, 0))
+    let extensions = rtp.ext.writer()
+    let mut rx = decode(f, s, false, 0, 8, 0, 0)
+    let mut pcm = pcm_buffer(s)
+    let mut payload: Bytes = list.new()
+    list.fill(mut payload, 400, 0)
+    let mut silence = 0u64
+    let mut lost = false
+    let mut played = 0u64
+    for i in 0u64 .. 60 {
+        let input = if i < 10 || i >= 50 {
+            signal(i, 440.0, 0.0, false)
+        } else {
+            pcm_buffer(s)
+        }
+        let n = result.unwrap(opus.encode_f32(mut enc, input, mut payload))
+        let fields = rtp.header.Fields(
+            marker: i == 0 || i == 50,
+            pt: s.payload_type,
+            seq: int.truncate((int.widen(s.first_sequence) : u64) + i),
+            ts: timestamp(i),
+            ssrc: s.ssrc,
+        )
+        let mut wire: Bytes = list.with_capacity(s.packet_bytes)
+        result.unwrap(rtp.header.write(mut wire, fields, view extensions))
+        list.append(mut wire, list.slice(payload, 0, n))
+        let _ = result.unwrap(srtp.protect_rtp(mut tx, mut wire))
+        if n == 1 && silence > 0 && !lost {
+            lost = true
+            continue
+        }
+        let now = host.mono_ns(clock) / 1000
+        voip.receive(mut rx, take wire, now)?
+        if played < i {
+            assert(next(mut rx, now, mut pcm, played).source == Concealed)
+            played += 1
+        }
+        let frame = next(mut rx, now, mut pcm, played)
+        if n == 1 {
+            assert(frame.source == Silence && i < 50)
+            silence += 1
+        } else {
+            assert(frame.source == Received)
+        }
+        played += 1
+        assert(voip.play(mut rx, now, mut pcm)? == None)
+    }
+    assert(lost && silence > 10 && played == 60)
+    Ok(())
+}
+
 @test
 fn tampering_cannot_poison_replay_or_playout(f: Foreign[opus.Opus]) -> Result[(), voip.Error] {
     let s = stream(Mono)

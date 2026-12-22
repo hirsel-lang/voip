@@ -1,0 +1,450 @@
+//! Reorder, timing and loss recovery for one stream of fixed-duration audio packets.
+
+pub type Format {
+    rate: u64,
+    channels: u64
+}
+
+pub type Config {
+    format: Format,
+    frame_samples: u64,
+    packet_bytes: u64,
+    window: u64,
+    min_wait_ns: u64,
+    max_wait_ns: u64
+}
+
+/// The caller extends wrapping wire counters before admission. Sequence counts packets
+/// sent, time counts samples including pauses. Mark the first packet after a pause with
+/// start. A silence packet is still decoded. A higher epoch replaces all held packets.
+pub type Frame {
+    arrival_ns: u64,
+    epoch: u64,
+    sequence: u64,
+    time: u64,
+    start: bool,
+    silence: bool
+}
+
+pub type Admission: key = Queued | Late | Duplicate
+
+pub type Refusal = Config | Clock | Epoch | PacketSize | Window | Time | Capacity(Capacity)
+
+/// `Damaged` leaves the decoder where it was.
+pub type Decoded = Whole | Damaged
+
+/// `Attempted` advanced the decoder without establishing that the packet held the lost audio.
+/// `Unavailable` leaves the decoder where it was.
+pub type Recovery = Recovered | Attempted | Unavailable
+
+/// A codec as plain functions over its decoder state. Each successful call writes one whole
+/// frame and advances the state by that frame, except as `Decoded` and `Recovery` say.
+/// `recover` receives one later packet and the distance back to the missing frame, in samples.
+/// It is called at most once per position and only within `recovery_samples` (zero disables it).
+pub type Codec[D, E] {
+    // Maximum primitive codec operations per callback, including any packet inspection.
+    max_steps: u64,
+    recovery_samples: u64,
+    decode: fn(mut D, View[Bytes], mut Bytes) -> Result[Decoded, E],
+    recover: fn(mut D, View[Bytes], u64, mut Bytes) -> Result[Recovery, E],
+    conceal: fn(mut D, mut Bytes) -> Result[(), E],
+    reset: fn(mut D) -> Result[(), E]
+}
+
+/// `Received` and `Silence` came from the frame's own packet. The others replace a packet
+/// that was lost, late or damaged.
+pub type Source: key = Received | Silence | Recovered | Attempted | Concealed
+
+pub type Played: key {
+    epoch: u64,
+    sequence: u64,
+    time: u64,
+    source: Source
+}
+
+pub type Error[E] = Clock | FrameSize | Codec(E)
+
+// Missing holds the arrival time of the first packet seen past the position.
+type Slot = Missing(u64) | Held(Packet)
+
+type Packet {
+    start: bool,
+    time: u64,
+    length: u64,
+    silence: bool
+}
+
+type Arrival {
+    time: u64,
+    at_ns: u64
+}
+
+type Place = Late | At(u64) | Outside
+
+// Positions are extended sequence numbers. Those from `next` to `highest` are undecided and
+// live at `position % window`. Until the first frame plays, an earlier packet may lower `next`.
+pub opaque type Playout {
+    config: Config,
+    epoch: u64,
+    now_ns: u64,
+    wait_ns: u64,
+    jitter_ns: u64,
+    latest: Option[Arrival],
+    started: bool,
+    settled: bool,
+    fresh: bool,
+    since_ns: u64,
+    next: u64,
+    highest: u64,
+    played: Option[u64],
+    slots: List[Slot],
+    packets: Bytes
+}
+
+const MAX_WINDOW: u64 = 32768
+
+// A position needs a representable successor, including when the ring is empty.
+const END: u64 = 0xffffffffffffffff
+
+pub fn new(config: Config) -> Result[Playout, Refusal] {
+    if config.format.rate == 0
+        || (config.format.channels != 1 && config.format.channels != 2)
+        || config.frame_samples > END / (4 * config.format.channels)
+        || config.frame_samples == 0
+        || config.packet_bytes == 0
+        || config.window == 0
+        || config.window > MAX_WINDOW
+        || config.min_wait_ns > config.max_wait_ns {
+        return Error(Config)
+    }
+    let mut slots: List[Slot] = list.new()
+    list.try_reserve(mut slots, config.window) ?=> |e| Capacity(e)
+    list.fill(mut slots, config.window, Missing(0))
+    let storage = int.saturating_mul(config.window, config.packet_bytes)
+    let mut packets: Bytes = list.new()
+    list.try_reserve(mut packets, storage) ?=> |e| Capacity(e)
+    list.fill(mut packets, storage, 0)
+    Ok(Playout(
+        config: config,
+        epoch: 0,
+        now_ns: 0,
+        wait_ns: config.min_wait_ns,
+        jitter_ns: 0,
+        latest: None,
+        started: false,
+        settled: false,
+        fresh: true,
+        since_ns: 0,
+        next: 0,
+        highest: 0,
+        played: None,
+        slots: take slots,
+        packets: take packets,
+    ))
+}
+
+fn begin(mut p: Playout, epoch: u64) noalloc {
+    p.epoch = epoch
+    p.jitter_ns = 0
+    p.wait_ns = p.config.min_wait_ns
+    p.latest = None
+    p.started = false
+    p.settled = false
+    p.fresh = true
+    p.played = None
+}
+
+/// Drop every held packet and start over at `epoch`. The decoder is reset before the next
+/// frame. Raise the epoch to refuse packets still in flight from before the reset.
+pub fn reset(mut p: Playout, epoch: u64) -> Result[(), Refusal] noalloc {
+    if epoch < p.epoch {
+        return Error(Epoch)
+    }
+    begin(mut p, epoch)
+    Ok(())
+}
+
+/// Time of the last admission or play call, for callers checking a packet before admission.
+pub fn now_ns(p: Playout) -> u64 noalloc {
+    p.now_ns
+}
+
+/// Current wait for a missing packet, in nanoseconds.
+pub fn wait_ns(p: Playout) -> u64 noalloc {
+    p.wait_ns
+}
+
+fn slot(p: Playout, position: u64) -> Slot noalloc {
+    p.slots[position % p.config.window]
+}
+
+fn put(mut p: Playout, position: u64, value: Slot) noalloc {
+    let at = position % p.config.window
+    p.slots[at] = value
+}
+
+fn place(p: Playout, position: u64) -> Place noalloc {
+    if !p.started {
+        return At(position)
+    }
+    if position < p.next && (p.settled || p.highest - position >= p.config.window) {
+        return Late
+    }
+    let lo = order.min(position, p.next)
+    let hi = order.max(position, p.highest) + 1
+    if hi - lo > p.config.window {
+        return Outside
+    }
+    At(position)
+}
+
+/// Whether `admit` would find room for this sequence number. It reads only the number, so a
+/// caller can ask before it authenticates the packet.
+pub fn fits(p: Playout, epoch: u64, sequence: u64) -> bool noalloc {
+    if epoch < p.epoch || sequence == END {
+        return false
+    }
+    epoch > p.epoch
+        || match place(p, sequence) {
+            Outside => false,
+            _ => true,
+        }
+}
+
+// Whether `later` leaves room for `positions` whole frames after `earlier`.
+fn follows(p: Playout, earlier: u64, later: u64, positions: u64) -> bool noalloc {
+    later >= earlier && (later - earlier) / p.config.frame_samples >= positions
+}
+
+fn held_after(p: Playout, position: u64) -> Option[(u64, Packet)] noalloc {
+    for i in position + 1 .. p.highest + 1 {
+        if let Held(packet) = slot(p, i) {
+            return Some((i, packet))
+        }
+    }
+    None
+}
+
+fn consistent(p: Playout, position: u64, time: u64) -> bool noalloc {
+    if !p.started {
+        return true
+    }
+    let mut before: Option[(u64, u64)] = None
+    if position >= p.next {
+        if let Some(played) = p.played {
+            before = Some((p.next - 1, played))
+        }
+        let mut i = order.min(position, p.highest + 1)
+        while i > p.next {
+            i -= 1
+            if let Held(packet) = slot(p, i) {
+                before = Some((i, packet.time))
+                break
+            }
+        }
+    }
+    if let Some((i, earlier)) = before {
+        if !follows(p, earlier, time, position - i) {
+            return false
+        }
+    }
+    let from = if position < p.next {
+        p.next - 1
+    } else {
+        position
+    }
+    if let Some((i, packet)) = held_after(p, from) {
+        return follows(p, time, packet.time, i - position)
+    }
+    true
+}
+
+// RFC 3550 interarrival variation over the packets that advance the stream. A pause says
+// nothing about the network, so its first packet only starts a new measurement.
+fn measure(mut p: Playout, frame: Frame, now_ns: u64) noalloc {
+    if let Some(latest) = p.latest {
+        if !frame.start {
+            let samples = frame.time - latest.time
+            let sent = int.saturating_mul(samples, 1000000000) / p.config.format.rate
+            let arrived = now_ns - latest.at_ns
+            let variation = order.max(sent, arrived) - order.min(sent, arrived)
+            p.jitter_ns = if variation >= p.jitter_ns {
+                p.jitter_ns + (variation - p.jitter_ns) / 16
+            } else {
+                p.jitter_ns - (p.jitter_ns - variation) / 16
+            }
+            p
+                .wait_ns = order.min(
+                p.config.max_wait_ns,
+                int.saturating_add(p.config.min_wait_ns, int.saturating_mul(4, p.jitter_ns)),
+            )
+        }
+    }
+    p.latest = Some(Arrival(time: frame.time, at_ns: now_ns))
+}
+
+/// Copy in one packet. The caller has already authenticated it and decided it may be heard.
+/// `arrival_ns` never decreases. A refusal changes nothing; after `Window`, play what is due and
+/// try again, or raise the epoch to follow a stream that has moved on.
+pub fn admit(mut p: Playout, frame: Frame, packet: Bytes) -> Result[Admission, Refusal] noalloc {
+    let now_ns = frame.arrival_ns
+    if now_ns < p.now_ns {
+        return Error(Clock)
+    }
+    if list.len(packet) > p.config.packet_bytes {
+        return Error(PacketSize)
+    }
+    if frame.sequence == END {
+        return Error(Window)
+    }
+    if frame.epoch < p.epoch {
+        return Error(Epoch)
+    }
+    if frame.epoch > p.epoch {
+        begin(mut p, frame.epoch)
+    }
+    let position = match place(p, frame.sequence) {
+        Outside => return Error(Window),
+        Late => {
+            p.now_ns = now_ns
+            return Ok(Late)
+        },
+        At(i) => i,
+    }
+    if p.started && position >= p.next && position <= p.highest {
+        if let Held(_) = slot(p, position) {
+            p.now_ns = now_ns
+            return Ok(Duplicate)
+        }
+    }
+    if !consistent(p, position, frame.time) {
+        return Error(Time)
+    }
+    p.now_ns = now_ns
+    if !p.started {
+        p.started = true
+        p.since_ns = now_ns
+        p.next = position
+        p.highest = position
+        measure(mut p, frame, now_ns)
+    } else if position > p.highest {
+        for i in p.highest + 1 .. position {
+            put(mut p, i, Missing(now_ns))
+        }
+        p.highest = position
+        measure(mut p, frame, now_ns)
+    } else if position < p.next {
+        let since = p.since_ns
+        for i in position + 1 .. p.next {
+            put(mut p, i, Missing(since))
+        }
+        p.next = position
+    }
+    let length = list.len(packet)
+    put(
+        mut p,
+        position,
+        Held(Packet(start: frame.start, time: frame.time, length: length, silence: frame.silence)),
+    )
+    let at = position % p.config.window * p.config.packet_bytes
+    list.copy_from_slice(mut p.packets, at, packet)
+    Ok(Queued)
+}
+
+/// Whether `play` has a frame at `now_ns`: the next packet is here, or the wait for it is over.
+pub fn ready(p: Playout, now_ns: u64) -> bool noalloc {
+    if !p.started || p.next > p.highest {
+        return false
+    }
+    let settled = p.settled
+        || p.highest + 1 - p.next >= p.config.window
+        || int.saturating_sub(now_ns, p.since_ns) >= p.wait_ns
+    settled
+        && match slot(p, p.next) {
+            Held(_) => true,
+            Missing(since) => int.saturating_sub(now_ns, since) >= p.wait_ns,
+        }
+}
+
+fn stored(p: Playout, position: u64, length: u64) -> View[Bytes] in p noalloc {
+    let at = position % p.config.window * p.config.packet_bytes
+    list.slice(p.packets, at, at + length)
+}
+
+/// Write one whole frame of interleaved little-endian f32 into a caller buffer of exactly
+/// that size, or return `None` if none is ready. Every position plays
+/// once and in order. A missing one is recovered only from a packet that has already arrived.
+/// Keep one decoder per playout and use it for nothing else. A codec error consumes the
+/// position, except an error from its `reset`.
+pub fn play[D, E](
+    mut p: Playout,
+    mut decoder: D,
+    codec: Codec[D, E],
+    now_ns: u64,
+    mut pcm: Bytes,
+) -> Result[Option[Played], Error[E]] {
+    if now_ns < p.now_ns {
+        return Error(Clock)
+    }
+    if list.len(pcm) != p.config.frame_samples * 4 * p.config.format.channels {
+        return Error(FrameSize)
+    }
+    p.now_ns = now_ns
+    if !ready(p, now_ns) {
+        return Ok(None)
+    }
+    if p.fresh {
+        codec.reset(mut decoder) ?=> |take e| Codec(e)
+        p.fresh = false
+    }
+    let position = p.next
+    p.settled = true
+    p.next += 1
+    let (time, source): (u64, Source) = match slot(p, position) {
+        Held(packet) => {
+            p.played = Some(packet.time)
+            let data = stored(p, position, packet.length)
+            let source: Source = match codec.decode(mut decoder, data, mut pcm)
+                ?=> |take e| Codec(e) {
+                Whole => if packet.silence {
+                    Silence
+                } else {
+                    Received
+                },
+                Damaged => {
+                    codec.conceal(mut decoder, mut pcm) ?=> |take e| Codec(e)
+                    Concealed
+                },
+            }
+            (packet.time, source)
+        },
+        Missing(_) => {
+            let (at, cover) = option.unwrap(held_after(p, position))
+            // A marked restart puts any unsent pause AFTER the lost packets. Without
+            // that marker, work backwards from the first known sample after the gap.
+            let time = if cover.start {
+                option.unwrap(p.played) + p.config.frame_samples
+            } else {
+                cover.time - (at - position) * p.config.frame_samples
+            }
+            let back = cover.time - time
+            p.played = Some(time)
+            let recovery: Recovery = if back <= codec.recovery_samples {
+                let data = stored(p, at, cover.length)
+                codec.recover(mut decoder, data, back, mut pcm) ?=> |take e| Codec(e)
+            } else {
+                Unavailable
+            }
+            let source: Source = match recovery {
+                Recovered => Recovered,
+                Attempted => Attempted,
+                Unavailable => {
+                    codec.conceal(mut decoder, mut pcm) ?=> |take e| Codec(e)
+                    Concealed
+                },
+            }
+            (time, source)
+        },
+    }
+    Ok(Some(Played(epoch: p.epoch, sequence: position, time: time, source: source)))
+}

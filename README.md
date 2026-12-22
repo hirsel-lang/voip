@@ -24,10 +24,15 @@ must advance by one frame per packet. RTP timestamps and sequence numbers
 wrap normally. Set decoder complexity to 6 for LACE or 7 for NoLACE on
 wideband SILK, as defined by libopus.
 
+[`hirsel.ai/playout`](playout/README.md) holds packets, waits for late ones and
+decides what each missing frame is replaced with. It knows nothing about RTP,
+SRTP or Opus, so a caller with its own transport can use it directly.
+`Silence` marks a packet that arrived without audio, which is not loss.
+
 The reorder wait follows measured interarrival variation and stays between
 the configured minimum and maximum. Choose a window of 1–128 sequence
 positions and a maximum protected datagram size. The receive path holds at
-most one window of undecided positions and one batch of ready events. It
+most one window of packets, including those ready to play. It
 rejects oversized or out-of-window datagrams and applies backpressure while a
 batch is ready. Keep a datagram if it may need to be retried after `Drain` or
 `Window`. An unsupported sequence jump can require a new stream. A lost
@@ -35,13 +40,14 @@ frame is recovered using DRED when the following packet covers it, then
 in-band FEC for a single-frame lookback, then PLC. Libopus may perform PLC
 inside the FEC call if the packet has no FEC.
 
-The transport laws inject PCM and use simulated arrival times. One of
-them replays seeded loss bursts, reordering, stragglers and stalls, and checks
-that every frame plays once, in order, within the configured waits. The capture
-and duplex playout law uses Miniaudio's null backend, so it needs no audio
-hardware. On Linux, running the laws requires the PipeWire client library.
+The DTX law passes encoded silence and speech through SRTP with monotonic
+arrival times. A separate simulation replays seeded loss bursts, reordering,
+stragglers and stalls. It checks that every frame plays once, in order, within
+the configured waits. The capture and duplex playout law uses Miniaudio's
+null backend, so it needs no audio hardware. On Linux, running the laws requires the PipeWire client library.
 
 ```sh
-hirsel test . --all --locked \
+hirsel test . --all --locked --grant Clock \
+  --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus \
   --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 ```

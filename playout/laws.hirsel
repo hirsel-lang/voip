@@ -1,0 +1,513 @@
+const FRAME: u64 = 960
+
+const FRAME_NS: u64 = 20000000
+
+const MIN_WAIT: u64 = 40000000
+
+const MAX_WAIT: u64 = 120000000
+
+type Step: key = Reset | Decode(u64) | Recover(u64, u64) | Conceal
+
+// A decoder that writes down each thing it is asked to do. A packet holds its own number.
+type Script {
+    steps: List[Step]
+}
+
+fn number(packet: Bytes) -> u64 {
+    list.word_le(packet, 0)
+}
+
+fn numbered(n: u64) -> Bytes {
+    let mut packet: Bytes = list.new()
+    list.fill(mut packet, 8, 0)
+    list.set_word_le(mut packet, 0, n)
+    take packet
+}
+
+fn scripted(reach: u64) -> playout.Codec[Script, ()] {
+    playout.Codec(
+        max_steps: 1,
+        recovery_samples: reach,
+        decode: fn(
+            mut d: Script,
+            packet: View[Bytes],
+            mut pcm: Bytes,
+        ) -> Result[playout.Decoded, ()] {
+            list.push(mut d.steps, Decode(number(packet)))
+            Ok(Whole)
+        },
+        recover: fn(
+            mut d: Script,
+            packet: View[Bytes],
+            back: u64,
+            mut pcm: Bytes,
+        ) -> Result[playout.Recovery, ()] {
+            list.push(mut d.steps, Recover(number(packet), back))
+            Ok(Recovered)
+        },
+        conceal: fn(mut d: Script, mut pcm: Bytes) -> Result[(), ()] {
+            list.push(mut d.steps, Conceal)
+            Ok(())
+        },
+        reset: fn(mut d: Script) -> Result[(), ()] {
+            list.push(mut d.steps, Reset)
+            Ok(())
+        },
+    )
+}
+
+fn queue(window: u64) -> playout.Playout {
+    result
+        .unwrap(playout
+        .new(playout.Config(
+        format: playout.Format(rate: 48000, channels: 1),
+        frame_samples: FRAME,
+        packet_bytes: 400,
+        window: window,
+        min_wait_ns: MIN_WAIT,
+        max_wait_ns: MAX_WAIT,
+    )))
+}
+
+const FIRST_SEQUENCE: u64 = 65533
+
+const FIRST_TIME: u64 = 0xffffff00
+
+fn sequence(position: u64) -> u64 {
+    FIRST_SEQUENCE + position
+}
+
+fn time(frames: u64) -> u64 {
+    FIRST_TIME + FRAME * frames
+}
+
+// Position in the stream, its time in frames, and what the packet says about itself.
+type Sent {
+    position: u64,
+    at: u64,
+    start: bool,
+    silence: bool
+}
+
+fn admit(mut p: playout.Playout, epoch: u64, sent: Sent, now: u64) -> playout.Admission {
+    let frame = playout.Frame(
+        arrival_ns: now,
+        epoch: epoch,
+        sequence: sequence(sent.position),
+        time: time(sent.at),
+        start: sent.start,
+        silence: sent.silence,
+    )
+    result.unwrap(playout.admit(mut p, frame, numbered(sent.position)))
+}
+
+fn speech(position: u64, at: u64) -> Sent {
+    Sent(position: position, at: at, start: false, silence: false)
+}
+
+fn quiet(position: u64, at: u64) -> Sent {
+    Sent(position: position, at: at, start: false, silence: true)
+}
+
+fn restart(position: u64, at: u64) -> Sent {
+    Sent(position: position, at: at, start: true, silence: false)
+}
+
+/// A received silence packet, a pause in sending and a lost packet are three different things,
+/// including across the wire counters’ rollover points.
+@test
+fn silence_pauses_and_loss_are_told_apart() -> Result[(), playout.Error[()]] {
+    let mut p = queue(8)
+    let mut d = Script(steps: list.new())
+    let mut pcm = hum(0, false)
+    let mut heard: List[(u64, playout.Source)] = list.new()
+    // Position 2 is lost inside silence. The sender then pauses for ten frames and restarts
+    // 300 ms later than its sample time says. 5 and 6 are lost in speech. After a second
+    // pause the first packet, 8, is lost.
+    let sent: List[
+        (u64, Sent),
+    ] = [
+        (0, speech(0, 0)),
+        (20000000, quiet(1, 1)),
+        (60000000, quiet(3, 3)),
+        (580000000, restart(4, 14)),
+        (640000000, speech(7, 17)),
+        (1060000000, speech(9, 38)),
+        (1160000000, restart(11, 43)),
+    ]
+    let mut now: u64 = 0
+    let mut next: u64 = 0
+    while now <= 1300000000 {
+        while next < list.len(sent) && sent[next].0 <= now {
+            assert(admit(mut p, 0, sent[next].1, now) == Queued)
+            next += 1
+        }
+        while let Some(frame) = playout.play(mut p, mut d, scripted(FRAME), now, mut pcm)? {
+            list.push(mut heard, (frame.time, frame.source))
+        }
+        if now == 580000000 {
+            assert(playout.wait_ns(p) == MIN_WAIT)
+        }
+        now += 10000000
+    }
+    let expected: List[
+        (u64, playout.Source),
+    ] = [
+        (time(0), Received),
+        (time(1), Silence),
+        (time(2), Recovered),
+        (time(3), Silence),
+        (time(14), Received),
+        (time(15), Concealed),
+        (time(16), Recovered),
+        (time(17), Received),
+        (time(37), Recovered),
+        (time(38), Received),
+        (time(39), Concealed),
+        (time(43), Received),
+    ]
+    assert(heard == expected)
+    let steps: List[
+        Step,
+    ] = [
+        Reset,
+        Decode(0),
+        Decode(1),
+        Recover(3, 960),
+        Decode(3),
+        Decode(4),
+        Conceal,
+        Recover(7, 960),
+        Decode(7),
+        Recover(9, 960),
+        Decode(9),
+        Conceal,
+        Decode(11),
+    ]
+    assert(d.steps == steps)
+    Ok(())
+}
+
+/// A new epoch or a reset silences everything held from before it, and the decoder starts
+/// from its reset state exactly once.
+@test
+fn nothing_from_an_earlier_epoch_is_heard() -> Result[(), playout.Error[()]] {
+    let mut p = queue(8)
+    let mut d = Script(steps: list.new())
+    let mut pcm = hum(0, false)
+    let _ = admit(mut p, 1, speech(0, 0), 0)
+    assert(option.is_some(playout.play(mut p, mut d, scripted(FRAME), MIN_WAIT, mut pcm)?))
+    let _ = admit(mut p, 1, speech(2, 2), MIN_WAIT)
+    let _ = admit(mut p, 1, speech(3, 3), MIN_WAIT)
+    assert(playout.wait_ns(p) > MIN_WAIT)
+    let _ = admit(mut p, 2, speech(500, 9), MIN_WAIT)
+    assert(playout.wait_ns(p) == MIN_WAIT)
+    let late = playout.Frame(
+        arrival_ns: MIN_WAIT,
+        epoch: 1,
+        sequence: sequence(1),
+        time: time(1),
+        start: false,
+        silence: false,
+    )
+    assert(
+        match playout.admit(mut p, late, numbered(1)) {
+            Error(Epoch) => true,
+            _ => false,
+        },
+    )
+    let first = playout.play(mut p, mut d, scripted(FRAME), 200000000, mut pcm)?
+    assert(
+        first
+            == Some(playout.Played(
+                epoch: 2,
+                sequence: sequence(500),
+                time: time(9),
+                source: Received,
+            )),
+    )
+    let _ = admit(mut p, 2, speech(501, 10), 200000000)
+    assert(playout.wait_ns(p) > MIN_WAIT)
+    assert(result.is_ok(playout.reset(mut p, 3)))
+    assert(playout.wait_ns(p) == MIN_WAIT)
+    assert(result.is_err(playout.reset(mut p, 2)))
+    assert(playout.play(mut p, mut d, scripted(FRAME), 900000000, mut pcm)? == None)
+    let _ = admit(mut p, 3, speech(502, 11), 900000000)
+    assert(option.is_some(playout.play(mut p, mut d, scripted(FRAME), 1100000000, mut pcm)?))
+    let steps: List[Step] = [Reset, Decode(0), Reset, Decode(500), Reset, Decode(502)]
+    assert(d.steps == steps)
+    Ok(())
+}
+
+@test
+fn refused_input_and_short_output_leave_the_frame_ready() -> Result[(), playout.Error[()]] {
+    let mut p = queue(2)
+    let mut d = Script(steps: list.new())
+    let mut short: Bytes = list.new()
+    let mut pcm = hum(0, false)
+    let frame = playout.Frame(
+        epoch: 0,
+        sequence: 0,
+        time: 0,
+        arrival_ns: FRAME_NS,
+        start: true,
+        silence: false,
+    )
+    let packet = numbered(0)
+    assert(result.unwrap(playout.admit(mut p, frame, packet)) == Queued)
+    let invalid = take frame with { sequence: 1, arrival_ns: MAX_WAIT }
+    assert(
+        match playout.admit(mut p, invalid, packet) {
+            Error(Time) => true,
+            _ => false,
+        },
+    )
+    assert(playout.now_ns(p) == FRAME_NS)
+    assert(
+        match playout.play(mut p, mut d, scripted(FRAME), 0, mut pcm) {
+            Error(Clock) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match playout.play(mut p, mut d, scripted(FRAME), MAX_WAIT, mut short) {
+            Error(FrameSize) => true,
+            _ => false,
+        },
+    )
+    assert(list.len(d.steps) == 0)
+    let frame = option.unwrap(playout.play(mut p, mut d, scripted(FRAME), MAX_WAIT, mut pcm)?)
+    assert(frame.sequence == 0 && frame.time == 0 && frame.source == Received)
+    assert(list.len(d.steps) == 2 && d.steps[0] == Reset && d.steps[1] == Decode(0))
+    Ok(())
+}
+
+/// Seeded loss, reordering, repeats and pauses through a window of eight. Every position plays
+/// once and in order, from its own packet if that was taken in, and otherwise at most from a
+/// later one that was.
+@test
+fn each_position_advances_the_decoder_once_with_what_has_arrived() -> Result[
+    (),
+    playout.Error[()],
+] {
+    let count: u64 = 400
+    let mut missing: u64 = 0
+    let mut repeats: u64 = 0
+    for seed in 0u64 .. 32 {
+        let mut plan = std.sim.world.plan(seed)
+        let mut frames: List[Sent] = list.new()
+        let mut arrivals: List[(u64, u64)] = list.new()
+        let mut at: u64 = 0
+        for i in 0u64 .. count {
+            let paused = i > 0 && std.sim.world.pick(mut plan, 40) == 0
+            if paused {
+                at += 1 + std.sim.world.pick(mut plan, 50)
+            }
+            list.push(mut frames, Sent(position: i, at: at, start: paused, silence: false))
+            let arrival = at * FRAME_NS + std.sim.world.pick(mut plan, 70000000)
+            if i == count - 1 || std.sim.world.pick(mut plan, 10) != 0 {
+                list.push(mut arrivals, (arrival, i))
+            }
+            if std.sim.world.pick(mut plan, 10) == 0 {
+                list.push(mut arrivals, (arrival + std.sim.world.pick(mut plan, 90000000), i))
+            }
+            at += 1
+        }
+        list.sort_ordered(mut arrivals)
+        let mut p = queue(8)
+        let mut d = Script(steps: list.new())
+        let mut pcm = hum(0, false)
+        let mut taken: List[bool] = list.new()
+        list.fill(mut taken, count, false)
+        let mut next: Option[u64] = None
+        let mut done: u64 = 0
+        for i in 0u64 .. list.len(arrivals) + 1 {
+            let (now, arrived) = if i < list.len(arrivals) {
+                (arrivals[i].0, Some(arrivals[i].1))
+            } else {
+                (arrivals[i - 1].0 + MAX_WAIT, None)
+            }
+            while let Some(
+                played,
+            ) = playout.play(mut p, mut d, scripted(3 * FRAME), now, mut pcm)? {
+                let k: u64 = played.sequence - sequence(0)
+                if let Some(expected) = next {
+                    assert(k == expected)
+                }
+                next = Some(k + 1)
+                done += 1
+                // One reset, then one step for each position played.
+                assert(list.len(d.steps) == done + 1)
+                match d.steps[done] {
+                    Decode(n) => assert(n == k && taken[k] && played.time == time(frames[k].at)),
+                    Recover(n, back) => {
+                        assert(
+                            !taken[k]
+                                && taken[n]
+                                && n > k
+                                && back >= (n - k) * FRAME
+                                && back <= 3 * FRAME,
+                        )
+                        if !frames[n].start {
+                            assert(back == (n - k) * FRAME)
+                        }
+                        assert(time(frames[n].at) - played.time == back)
+                    },
+                    Conceal => assert(!taken[k]),
+                    Reset => fail("one epoch resets once"),
+                }
+                if !taken[k] {
+                    missing += 1
+                }
+            }
+            if let Some(k) = arrived {
+                let frame = playout.Frame(
+                    arrival_ns: now,
+                    epoch: 0,
+                    sequence: sequence(k),
+                    time: time(frames[k].at),
+                    start: frames[k].start,
+                    silence: false,
+                )
+                match playout.admit(mut p, frame, numbered(k)) {
+                    Ok(Queued) => {
+                        assert(!taken[k])
+                        taken[k] = true
+                    },
+                    Ok(Duplicate) => {
+                        assert(taken[k])
+                        repeats += 1
+                    },
+                    Ok(Late) => assert(option.unwrap(next) > k),
+                    Error(Window) => {},
+                    Error(_) => fail("a packet of this stream was refused"),
+                }
+            }
+        }
+        assert(next == Some(count))
+    }
+    assert(missing > 0 && repeats > 0)
+    Ok(())
+}
+
+fn opus_codec() -> playout.Codec[opus.Decoder, opus.Error] {
+    playout.Codec(
+        max_steps: 1,
+        recovery_samples: 0,
+        decode: fn(
+            mut d: opus.Decoder,
+            packet: View[Bytes],
+            mut pcm: Bytes,
+        ) -> Result[playout.Decoded, opus.Error] {
+            let _ = opus.decode_view_f32(mut d, Some(view packet), mut pcm)?
+            Ok(Whole)
+        },
+        recover: fn(
+            mut d: opus.Decoder,
+            packet: View[Bytes],
+            back: u64,
+            mut pcm: Bytes,
+        ) -> Result[playout.Recovery, opus.Error] {
+            Ok(Unavailable)
+        },
+        conceal: fn(mut d: opus.Decoder, mut pcm: Bytes) -> Result[(), opus.Error] {
+            let _ = opus.decode_view_f32(mut d, None, mut pcm)?
+            Ok(())
+        },
+        reset: fn(mut d: opus.Decoder) -> Result[(), opus.Error] {
+            opus.decoder_reset(mut d)
+        },
+    )
+}
+
+fn hum(at: u64, loud: bool) -> Bytes {
+    let mut pcm: Bytes = list.new()
+    for i in 0u64 .. FRAME {
+        let n: f64 = float.from_int(at * FRAME + i)
+        let angle = 6.283185307179586 * n / 48000.0
+        let v = if loud {
+            0.2 * std.float.sin(150.0 * angle) + 0.1 * std.float.sin(450.0 * angle)
+        } else {
+            0.0
+        }
+        std.codec.put_f32(mut pcm, float.narrow(v))
+    }
+    take pcm
+}
+
+/// Through speech, DTX silence, loss inside each and the first speech afterwards, a live stream
+/// writes the same PCM as a bare libopus decoder that is given every packet and told of every loss.
+@test
+fn dtx_and_loss_match_the_reference_decoder(f: Foreign[opus.Opus]) -> Result[(), opus.Error] {
+    let mut enc = opus.encoder(f, Mono)?
+    opus.set_bitrate(mut enc, 32000)?
+    opus.set_dtx(mut enc, true)?
+    for complexity in [0i32, opus.DECODER_COMPLEXITY_LACE] {
+        let mut live = opus.decoder(f, Mono)?
+        let mut reference = opus.decoder(f, Mono)?
+        opus.set_decoder_complexity(mut live, complexity)?
+        opus.set_decoder_complexity(mut reference, complexity)?
+        let mut p = queue(8)
+        let mut pcm = hum(0, false)
+        let mut expected = hum(0, false)
+        let mut held: List[Option[Bytes]] = list.new()
+        let mut silent: u64 = 0
+        let mut lost: u64 = 0
+        let mut played: u64 = 0
+        for i in 0u64 .. 120 {
+            let mut packet: Bytes = list.new()
+            list.fill(mut packet, 400, 0)
+            let n = opus.encode_f32(mut enc, hum(i, i < 30 || i >= 80), mut packet)?
+            list.truncate(mut packet, n)
+            let now = i * FRAME_NS
+            if i == 20 || i == 50 || i == 90 {
+                list.push(mut held, None)
+            } else {
+                let frame = playout.Frame(
+                    arrival_ns: now,
+                    epoch: 0,
+                    sequence: sequence(i),
+                    time: time(i),
+                    start: false,
+                    silence: n == 1,
+                )
+                assert(result.unwrap(playout.admit(mut p, frame, packet)) == Queued)
+                list.push(mut held, Some(take packet))
+            }
+            while let Some(
+                frame,
+            ) = match playout.play(mut p, mut live, opus_codec(), now, mut pcm) {
+                Ok(frame) => frame,
+                Error(Codec(e)) => return Error(e),
+                Error(Clock) => fail("the clock is monotonic"),
+                Error(FrameSize) => fail("one mono frame"),
+            } {
+                let source: playout.Source = match held[played] {
+                    Some(packet) => {
+                        let _ = opus.decode_view_f32(
+                            mut reference,
+                            Some(view packet),
+                            mut expected,
+                        )?
+                        if list.len(packet) == 1 {
+                            silent += 1
+                            Silence
+                        } else {
+                            Received
+                        }
+                    },
+                    None => {
+                        let _ = opus.decode_view_f32(mut reference, None, mut expected)?
+                        lost += 1
+                        Concealed
+                    },
+                }
+                assert(frame.source == source && frame.time == time(played))
+                assert(pcm == expected)
+                played += 1
+            }
+        }
+        assert(played == 120 && silent > 20 && lost == 3)
+    }
+    Ok(())
+}
