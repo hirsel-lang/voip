@@ -44,10 +44,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/opus_dnn",
                 major: 1,
-                root: "sha256:5e94dca327903011674c55eeb7741b6b21d295ce19b3d220867241db43f6c7d6",
+                root: "sha256:76c17504c1a78dce5101909d1fe0171aa758eb2ad98690b74483e2d7e517901b",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/opus",
-                    rev: "8ad079d73f270f0190e52cec4022cd717c26f7fa",
+                    rev: "a48e8ca25699c51bca04d11d704555a6e0fd1097",
                     reference: Some("refs/heads/main"),
                     dir: Some("opus_dnn"),
                 ),
