@@ -35,7 +35,9 @@ frame is recovered using DRED when the following packet covers it, then
 in-band FEC for a single-frame lookback, then PLC. Libopus may perform PLC
 inside the FEC call if the packet has no FEC.
 
-The transport laws inject PCM and use simulated arrival times. The capture
+The transport laws inject PCM and use simulated arrival times. One of
+them replays seeded loss bursts, reordering, stragglers and stalls, and checks
+that every frame plays once, in order, within the configured waits. The capture
 and duplex playout law uses Miniaudio's null backend, so it needs no audio
 hardware. On Linux, running the laws requires the PipeWire client library.
 

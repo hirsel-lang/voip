@@ -19,6 +19,14 @@ jobs:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bf44d0a19ff846c0a2dfbd813923d78e57371560
     with:
       tests: . --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
+      required: |-
+        hirsel.ai/voip@1/laws/bounded_window_and_undrained_batch_refuse_without_consuming
+        hirsel.ai/voip@1/laws/burst_loss_and_reorder_use_dred_before_plc
+        hirsel.ai/voip@1/laws/fec_recovers_the_missing_tone_not_its_neighbors
+        hirsel.ai/voip@1/laws/headless_capture_and_duplex_playout
+        hirsel.ai/voip@1/laws/hostile_arrivals_meet_playout_deadlines_in_bounded_memory
+        hirsel.ai/voip@1/laws/stereo_tones_cross_rtp_and_srtp_rollover
+        hirsel.ai/voip@1/laws/tampering_cannot_poison_replay_or_playout
       allow: '{".":"Foreign"}'
       setup: sudo apt-get install -y libpipewire-0.3-0t64
       checks: hirsel pack . --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o voip.hpkg

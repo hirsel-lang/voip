@@ -405,6 +405,144 @@ fn bounded_window_and_undrained_batch_refuse_without_consuming(
     Ok(())
 }
 
+const NEVER: u64 = 0xffffffffffffffff
+
+const MIN_WAIT: u64 = 20000
+
+const MAX_WAIT: u64 = 60000
+
+const TICK: u64 = 5000
+
+// Arrival times of `n` packets sent every 20 ms: loss bursts of one to four, up to
+// 30 ms of jitter that reorders neighbours, stragglers 200 ms late, a stall that
+// releases ten packets at once, and five silent seconds with a hole before them.
+fn arrivals(seed: u64, n: u64) -> List[u64] {
+    let mut plan = std.sim.world.plan(seed)
+    let mut times: List[u64] = list.new()
+    let mut burst = 0u64
+    for i in 0u64 .. n {
+        let mut sent = i * 20000
+        if i > n / 2 {
+            sent += 5000000
+        }
+        let jitter = std.sim.world.pick(mut plan, 30000)
+        let kind = std.sim.world.pick(mut plan, 100)
+        if burst == 0 && kind < 8 {
+            burst = 1 + kind % 4
+        }
+        let at = if i == 0 {
+            0u64
+        } else if i == n / 2 || i == n - 1 {
+            sent
+        } else if i == n / 2 - 1 || burst > 0 {
+            NEVER
+        } else if i >= 100 && i < 110 {
+            110 * 20000
+        } else if kind > 96 {
+            sent + 200000
+        } else {
+            sent + jitter
+        }
+        burst = int.saturating_sub(burst, 1)
+        list.push(mut times, at)
+    }
+    take times
+}
+
+// The indices of the packets that arrive, in arrival order.
+fn delivery_order(times: List[u64]) -> List[u64] {
+    let mut sorted: List[u64] = list.new()
+    for i in 0u64 .. list.len(times) {
+        if times[i] == NEVER {
+            continue
+        }
+        list.push(mut sorted, i)
+        let mut at = list.len(sorted) - 1
+        while at > 0 && times[sorted[at - 1]] > times[i] {
+            sorted[at] = sorted[at - 1]
+            at -= 1
+        }
+        sorted[at] = i
+    }
+    take sorted
+}
+
+// Plays every frame due at `now`. The bounds follow from the configuration alone:
+// every position plays once and in order; nothing waits longer than the maximum
+// after audio at or past it arrived; a packet that arrived within the minimum wait
+// of the first one past it is played; and a lost one is not reported as received.
+fn drain(
+    mut rx: voip.Receiver,
+    mut pcm: Bytes,
+    now: u64,
+    mut played: u64,
+    times: List[u64],
+    ahead: List[u64],
+) {
+    while let Some(frame) = result.unwrap(voip.play(mut rx, now, mut pcm)) {
+        let k = played
+        assert(frame.timestamp == timestamp(k))
+        assert(now <= ahead[k] + MAX_WAIT + TICK)
+        let received = match frame.source {
+            Received => true,
+            _ => false
+        }
+        if received {
+            assert(times[k] <= now)
+        } else {
+            assert(times[k] == NEVER || times[k] >= ahead[k + 1] + MIN_WAIT)
+        }
+        played += 1
+    }
+}
+
+/// Seeded loss, reordering, jitter, stragglers and stalls keep playout complete, ordered
+/// and on time in bounded memory.
+@test
+fn hostile_arrivals_meet_playout_deadlines_in_bounded_memory(
+    f: Foreign[opus.Opus],
+) -> Result[(), voip.Error] {
+    let s = stream(Mono)
+    let n: u64 = 600
+    let mut tx = encode(f, s, false, 20)
+    let mut packets: List[Bytes] = list.new()
+    for i in 0u64 .. n {
+        list.push(mut packets, voip.send(mut tx, signal(i, 440.0, 0.0, false), i == 0)?)
+    }
+    for seed in 0u64 .. 4 {
+        let times = arrivals(seed, n)
+        let order = delivery_order(times)
+        let mut ahead: List[u64] = list.new()
+        list.fill(mut ahead, n + 1, NEVER)
+        for back in 0u64 .. n {
+            let k = n - 1 - back
+            ahead[k] = std.order.min(times[k], ahead[k + 1])
+        }
+        let mut rx = decode(f, s, false, 20, 32, MIN_WAIT, MAX_WAIT)
+        let mut pcm = pcm_buffer(s)
+        let mut played = 0u64
+        let mut delivered = 0u64
+        let mut now = 0u64
+        let finish = times[n - 1] + 200000 + MAX_WAIT
+        result.unwrap(
+            bound bytes 32768 {
+                while now <= finish {
+                    while delivered < list.len(order) && times[order[delivered]] <= now {
+                        let i = order[delivered]
+                        voip.receive(mut rx, copy_packet(packets[i]), times[i])?
+                        drain(mut rx, mut pcm, times[i], mut played, times, ahead)
+                        delivered += 1
+                    }
+                    drain(mut rx, mut pcm, now, mut played, times, ahead)
+                    now += TICK
+                }
+            },
+        )
+        assert(delivered == list.len(order) && played == n)
+    }
+    Ok(())
+}
+
 @test
 fn headless_capture_and_duplex_playout(
     audio: Foreign[miniaudio.Audio],
