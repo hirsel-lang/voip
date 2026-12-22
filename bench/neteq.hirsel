@@ -1,0 +1,218 @@
+// Copyright (c) 2013-2014 The WebRTC project authors. All Rights Reserved.
+// Schedule and audio loop ported from WebRTC 3710345e71ad3a7c1f4ed4efef152fd4fc24869a,
+// modules/audio_coding/neteq/{test/neteq_performance_unittest.cc,
+// tools/{neteq_performance_test,rtp_generator,audio_loop}.cc}. See webrtc/LICENSE
+// and webrtc/PATENTS. The receiver is hirsel.ai/playout.
+const LOOP: u64 = 320000
+
+const BLOCK: u64 = 1920
+
+const PULL: u64 = 320
+
+const MS: u64 = 1000000
+
+fn zeros(n: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.fill(mut b, n, 0)
+    take b
+}
+
+fn fixture(input: Stdin) -> Bytes waits {
+    let mut pcm: Bytes = list.with_capacity(LOOP * 2)
+    while list.len(pcm) < LOOP * 2 {
+        let n = result.unwrap(stdin.read(input, mut pcm, Never))
+        if n == 0 {
+            fail("short testfile32kHz.pcm")
+        }
+    }
+    take pcm
+}
+
+fn l16(source: Bytes, seq: u64, mut packet: Bytes) {
+    let at = seq * BLOCK % LOOP
+    for i in 0u64 .. BLOCK {
+        let bits: u16 = list.word_le(source, 2 * ((at + i) % LOOP))
+        list.set_word_be(mut packet, 2 * i, bits)
+    }
+}
+
+fn linear() -> playout.Codec[(), ()] {
+    playout.Codec(
+        max_steps: BLOCK,
+        recovery_samples: 0,
+        decode: fn(mut d: (), packet: View[Bytes], mut pcm: Bytes) -> Result[playout.Decoded, ()] {
+            for i in 0u64 .. BLOCK {
+                let v: i16 = list.word_be(packet, i * 2)
+                let sample: f32 = float.from_int(v) / 32768.0
+                list.set_word_le(mut pcm, i * 4, float.to_bits32(sample))
+            }
+            Ok(Whole)
+        },
+        recover: fn(
+            mut d: (),
+            packet: View[Bytes],
+            back: u64,
+            mut pcm: Bytes,
+        ) -> Result[playout.Recovery, ()] {
+            Ok(Unavailable)
+        },
+        conceal: fn(mut d: (), mut pcm: Bytes) -> Result[(), ()] {
+            for i in 0u64 .. BLOCK {
+                list.set_word_le(mut pcm, i * 4, 0u32)
+            }
+            Ok(())
+        },
+        reset: fn(mut d: ()) -> Result[(), ()] {
+            Ok(())
+        },
+    )
+}
+
+fn queue(rate: u64, frames: u64, size: u64) -> playout.Playout {
+    result
+        .unwrap(playout
+        .new(playout.Config(
+        format: playout.Format(rate: rate, channels: 1),
+        frame_samples: frames,
+        packet_bytes: size,
+        window: 64,
+        min_wait_ns: 0,
+        max_wait_ns: 0,
+    )))
+}
+
+fn neteq(clk: Clock, out: Stdout, source: Bytes, runtime_ms: u64, mode: String) waits {
+    let stress = mode == "10_Pl_10_Drift"
+    let ppm = mode == "ppm"
+    let bursts = mode == "bursts"
+    let mut p = queue(32000, BLOCK, BLOCK * 2)
+    let mut decoder = ()
+    let mut pcm = zeros(BLOCK * 4)
+    let mut packet = zeros(BLOCK * 2)
+    let mut paced = zeros(BLOCK * 5)
+    let mut pull = zeros(PULL * 4)
+    let mut remaining = 0u64
+    let mut offset = 0u64
+    let mut seq = 0u64
+    let mut dropped = 0u64
+    let mut due = 0u64
+    let shift = if stress {
+        6 * MS
+    } else if ppm {
+        6000u64
+    } else {
+        0u64
+    }
+    let mut following = 60 * MS + shift
+    let mut flipped_at = 0u64
+    let mut played = 0u64
+    let mut starved = 0u64
+    let mut checksum = 0u64
+    l16(source, 0, mut packet)
+    let start = host.mono_ns(clk)
+    for tick in 0u64 .. runtime_ms / 10 {
+        let now = tick * 10
+        while due <= now * MS {
+            let wire: u16 = int.truncate(seq)
+            if (stress && wire % 10 == 1)
+                || (bursts && seq % 100 >= 50 && seq % 100 < 52 + (seq / 100) % 4) {
+                dropped += 1
+            } else {
+                let frame = playout.Frame(
+                    epoch: 0,
+                    sequence: seq,
+                    time: seq * BLOCK,
+                    arrival_ns: if ppm {
+                        due
+                    } else {
+                        now * MS
+                    },
+                    start: false,
+                    silence: false,
+                )
+                assert(result.unwrap(playout.admit(mut p, frame, packet)) == Queued)
+            }
+            // GetRtpHeader returns the precomputed time, then advances the generator.
+            seq += 1
+            due = following
+            if shift == 0 || now < runtime_ms / 2 {
+                following += 60 * MS + shift
+            } else {
+                if flipped_at == 0 {
+                    flipped_at = seq
+                }
+                following += 60 * MS - shift
+            }
+            l16(source, seq, mut packet)
+        }
+        let mut written = 0u64
+        while written < PULL {
+            if remaining == 0 {
+                let frame = result
+                    .unwrap(playout.play(mut p, mut decoder, linear(), now * MS, mut pcm))
+                if option.is_none(frame) {
+                    starved += PULL - written
+                    for i in written .. PULL {
+                        list.set_word_le(mut pull, i * 4, 0u32)
+                    }
+                    break
+                }
+                played += 1
+                remaining = result.unwrap(playout.pace(mut p, pcm, mut paced, 120000))
+                offset = 0
+            }
+            let n = order.min(remaining, PULL - written)
+            list.copy_from_slice(
+                mut pull,
+                written * 4,
+                list.slice(paced, offset * 4, (offset + n) * 4),
+            )
+            offset += n
+            written += n
+            remaining -= n
+        }
+        checksum += int.widen((list.word_le(pull, 0) : u32))
+    }
+    let elapsed = host.mono_ns(clk) - start
+    let stats = playout.stats(p)
+    assert(played > 0 && checksum > 0 && elapsed > 0)
+    assert(!stress || (dropped > 0 && stats.missing > 0 && stats.drift_ppm < 0))
+    assert(stress || bursts || ppm || (stats.missing == 0 && starved == 0))
+    assert(!bursts || (dropped > 0 && stats.missing > 0))
+    assert(!ppm || stats.drift_ppm == -100)
+    result
+        .unwrap(stdout.write(
+        out, "ms=\(runtime_ms) pulls=\(runtime_ms / 10) packets=\(seq) drops=\(dropped) flipped_at=\(flipped_at) played=\(played) concealed=\(stats.missing) starved_samples=\(starved) ppm=\(stats.drift_ppm) elapsed_ns=\(elapsed) checksum=\(checksum)\n",
+    ))
+}
+
+pub fn main(
+    tasks: Tasks,
+    loan: Cores,
+    argv: Args,
+    input: Stdin,
+    clk: Clock,
+    out: Stdout,
+    f: Foreign[opus.Opus],
+) -> Result[(), Exit] waits {
+    let mode = option.unwrap(args.get(argv, 0))
+    let source = fixture(input)
+    if mode == "0_Pl_0_Drift" || mode == "10_Pl_10_Drift" || mode == "ppm" || mode == "bursts" {
+        let duration = match args.get(argv, 1) {
+            Some("quick") => 100000u64,
+            Some("full") => 10000000u64,
+            _ => return Error(Exit(status: 2)),
+        }
+        neteq(clk, out, source, duration, mode)
+    } else if mode == "plain" || mode == "fec" || mode == "neural" || mode == "dred" {
+        let speakers = match args.get(argv, 1) {
+            Some("1") => 1u64,
+            Some("6") => 6u64,
+            _ => return Error(Exit(status: 2)),
+        }
+        voice(tasks, loan, f, clk, out, input, source, mode, speakers)
+    } else {
+        return Error(Exit(status: 2))
+    }
+    Ok(())
+}

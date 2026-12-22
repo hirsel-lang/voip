@@ -511,3 +511,80 @@ fn dtx_and_loss_match_the_reference_decoder(f: Foreign[opus.Opus]) -> Result[(),
     }
     Ok(())
 }
+
+@test
+fn a_cover_must_arrive_and_fit_before_the_deadline() -> Result[(), playout.Error[()]] {
+    let mut p = queue(8)
+    let mut d = Script(steps: list.new())
+    let mut pcm = hum(0, false)
+    let codec = scripted(FRAME * 3)
+    let _ = admit(mut p, 0, speech(0, 0), 0)
+    let _ = playout.play(mut p, mut d, codec, MIN_WAIT, mut pcm)?
+    let budget = playout.Budget(deadline_ns: 150000000, recovery_ns: 5000000)
+    let first = option.unwrap(playout.play_due(mut p, mut d, codec, 60000000, budget, mut pcm)?)
+    assert(first.source == Concealed && first.sequence == sequence(1))
+    let _ = admit(mut p, 0, speech(4, 4), 80000000)
+    let fit = option.unwrap(playout.play_until(mut p, mut d, codec, 145000000, budget, mut pcm)?)
+    assert(fit.source == Recovered && fit.sequence == sequence(2))
+    let too_late = option.unwrap(
+        playout.play_until(mut p, mut d, codec, 145000001, budget, mut pcm)?,
+    )
+    assert(too_late.source == Concealed && too_late.sequence == sequence(3))
+    assert(admit(mut p, 0, speech(3, 3), 146000000) == Late)
+    let last = option.unwrap(playout.play(mut p, mut d, codec, 146000000, mut pcm)?)
+    assert(last.source == Received && last.sequence == sequence(4))
+    let expected: List[
+        Step,
+    ] = [Reset, Decode(0), Conceal, Recover(4, FRAME * 2), Conceal, Decode(4)]
+    assert(d.steps == expected)
+    let stats = playout.stats(p)
+    assert(stats.missing == 3 && stats.late == 1 && stats.out_of_time == 1 && stats.reordered == 0)
+    Ok(())
+}
+
+@test
+fn rejoin_discards_the_stalled_backlog_once() -> Result[(), playout.Error[()]] {
+    let mut p = queue(8)
+    let mut d = Script(steps: list.new())
+    let mut pcm = hum(0, false)
+    let _ = admit(mut p, 0, speech(0, 0), 0)
+    let _ = playout.play(mut p, mut d, scripted(FRAME), MIN_WAIT, mut pcm)?
+    let _ = admit(mut p, 0, speech(3, 3), 60000000)
+    let _ = admit(mut p, 0, speech(2, 2), 65000000)
+    let _ = admit(mut p, 0, speech(8, 8), 160000000)
+    assert(playout.rejoin(mut p) == 7)
+    assert(playout.rejoin(mut p) == 0)
+    let frame = option.unwrap(playout.play(mut p, mut d, scripted(FRAME), 160000000, mut pcm)?)
+    assert(frame.sequence == sequence(8))
+    let steps: List[Step] = [Reset, Decode(0), Reset, Decode(8)]
+    assert(d.steps == steps)
+    let stats = playout.stats(p)
+    assert(stats.reordered == 1 && stats.late == 0 && stats.skipped == 7 && stats.missing == 0)
+    Ok(())
+}
+
+@test
+fn drift_changes_sign_without_cutting_the_final_sample() {
+    let mut p = queue(128)
+    let _ = admit(mut p, 0, speech(0, 0), 0)
+    let _ = admit(mut p, 0, speech(50, 50), 1000100000)
+    let _ = admit(mut p, 0, speech(49, 49), 1000200000)
+    assert(playout.stats(p).drift_ppm == 100)
+    let mut pcm = hum(0, true)
+    let mut dst = hum(0, false)
+    list.append(mut dst, pcm)
+    list.set_word_le(mut pcm, 4 * (FRAME - 1), float.to_bits32(0.00001))
+    let mut total = 0u64
+    for i in 0u64 .. 125 {
+        total += result.unwrap(playout.pace(mut p, pcm, mut dst, 1000))
+    }
+    assert(total == 125 * FRAME + 12)
+    let _ = admit(mut p, 0, speech(100, 100), 2000000000)
+    assert(playout.stats(p).drift_ppm == -100)
+    for i in 0u64 .. 125 {
+        let n = result.unwrap(playout.pace(mut p, pcm, mut dst, 1000))
+        assert(list.slice(dst, (n - 1) * 4, n * 4) == list.slice(pcm, (FRAME - 1) * 4, FRAME * 4))
+        total += n
+    }
+    assert(total == 250 * FRAME)
+}

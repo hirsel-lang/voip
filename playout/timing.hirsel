@@ -1,0 +1,110 @@
+pub type Budget {
+    deadline_ns: u64,
+    recovery_ns: u64
+}
+
+/// Per epoch. Positive drift means the sender takes longer to deliver a sample.
+pub type Stats {
+    drift_ppm: i64,
+    reordered: u64,
+    late: u64,
+    missing: u64,
+    out_of_time: u64,
+    skipped: u64
+}
+
+fn empty_stats() -> Stats noalloc {
+    Stats(drift_ppm: 0, reordered: 0, late: 0, missing: 0, out_of_time: 0, skipped: 0)
+}
+
+pub fn stats(p: Playout) -> Stats noalloc {
+    p.stats
+}
+
+fn ns_per_second(ppm: i64) -> u64 noalloc {
+    int.narrow(1000000000 + ppm * 1000)
+}
+
+// Compare elapsed times over at least one second of media. Ignore reordered
+// arrivals and don't carry a slope across a talkspurt boundary.
+fn estimate(mut p: Playout, frame: Frame) noalloc {
+    let point = Arrival(time: frame.time, at_ns: frame.arrival_ns)
+    if frame.start {
+        p.anchor = None
+    }
+    let Some(base) = p.anchor else {
+        p.anchor = Some(point)
+        return
+    }
+    let samples = frame.time - base.time
+    if samples < p.config.format.rate {
+        return
+    }
+    p.anchor = Some(point)
+    let elapsed = frame.arrival_ns - base.at_ns
+    let expected = int.saturating_mul(samples, 1000000000) / p.config.format.rate
+    if expected == 0 || expected > 10000000000 || elapsed > 20000000000 {
+        return
+    }
+    let ratio: i64 = int.narrow(elapsed * 1000000 / expected)
+    p.stats.drift_ppm = order.max(-120000, order.min(120000, ratio - 1000000))
+}
+
+/// After an output stall, skip the backlog in constant time. Only call this on
+/// a discontinuity. Reset decoder history once before decoding the newest packet.
+pub fn rejoin(mut p: Playout) -> u64 noalloc {
+    if !p.started || p.next >= p.highest {
+        return 0
+    }
+    let skipped = p.highest - p.next
+    p.stats.skipped += skipped
+    p.next = p.highest
+    p.played = None
+    p.fresh = true
+    p.settled = true
+    p.remainder = 0
+    p.anchor = p.latest
+    skipped
+}
+
+/// Resample a whole decoded packet for the local clock, preserving both endpoints.
+/// Supply room for up to 112% of the input. Returns sample frames written per
+/// channel. Fractional samples carry across calls. No state changes on refusal.
+pub fn pace(
+    mut p: Playout,
+    pcm: Bytes,
+    mut dst: Bytes,
+    limit_ppm: u64,
+) -> Result[u64, Refusal] noalloc {
+    let frames = p.config.frame_samples
+    let channels = p.config.format.channels
+    let stride = channels * 4
+    if frames > 1000000 || frames < 2 || list.len(pcm) != frames * stride {
+        return Error(PacketSize)
+    }
+    let limit: i64 = int.narrow(order.min(limit_ppm, 120000))
+    let ppm = order.max(-limit, order.min(limit, p.stats.drift_ppm))
+    let total = p.remainder + (int.narrow(frames) : i64) * ppm
+    let n: u64 = int.narrow(order.max(2, (int.narrow(frames) : i64) + total / 1000000))
+    if list.len(dst) < n * stride {
+        return Error(PacketSize)
+    }
+    p.remainder = total % 1000000
+    if frames == n {
+        list.copy_from_slice(mut dst, 0, pcm)
+        return Ok(n)
+    }
+    for i in 0u64 .. n {
+        let scaled = i * (frames - 1)
+        let left = scaled / (n - 1)
+        let right = order.min(frames - 1, left + 1)
+        let blend: f64 = float.from_int(scaled % (n - 1)) / float.from_int(n - 1)
+        for c in 0u64 .. channels {
+            let a = float.widen(float.from_bits32(list.word_le(pcm, left * stride + 4 * c)))
+            let b = float.widen(float.from_bits32(list.word_le(pcm, right * stride + 4 * c)))
+            let sample = float.narrow(a + (b - a) * blend)
+            list.set_word_le(mut dst, i * stride + 4 * c, float.to_bits32(sample))
+        }
+    }
+    Ok(n)
+}

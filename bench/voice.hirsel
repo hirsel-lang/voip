@@ -1,0 +1,342 @@
+const VOICE: u64 = 960
+
+const PERIOD: u64 = 20000000
+
+const BLOCKS: u64 = 250
+
+const SLOT: u64 = 80
+
+const START: u64 = 60000000
+
+const RENDER: u64 = 6000000
+
+fn read32(pcm: Bytes, i: u64) -> f64 noalloc {
+    float.widen(float.from_bits32(list.word_le(pcm, i * 4)))
+}
+
+fn put32(mut pcm: Bytes, i: u64, sample: f64) noalloc {
+    list.set_word_le(mut pcm, i * 4, float.to_bits32(float.narrow(sample)))
+}
+
+// Stagger talkers around the same 10 s loop. Linear interpolation at 3:2.
+fn reference(source: Bytes, speaker: u64, index: u64) -> f64 {
+    let pos = index * 2
+    let at = (pos / 3 + speaker * 49331) % LOOP
+    let a: i16 = list.word_le(source, 2 * at)
+    let b: i16 = list.word_le(source, 2 * ((at + 1) % LOOP))
+    let blend: f64 = float.from_int(pos % 3) / 3.0
+    (float.from_int(a) * (1.0 - blend) + float.from_int(b) * blend) / 32768.0
+}
+
+type Talker {
+    wire: Bytes,
+    decoder: voip.Decoding,
+    queue: playout.Playout,
+    lookahead: u64,
+    payload: u64,
+    redundant: u64
+}
+
+fn prepare(f: Foreign[opus.Opus], source: Bytes, speaker: u64, mode: String) -> Talker {
+    let fec = mode == "fec"
+    let dred = mode == "dred"
+    let depth = if dred {
+        10i32
+    } else {
+        0i32
+    }
+    let complexity = if mode == "neural" || dred {
+        opus.DECODER_COMPLEXITY_NOLACE
+    } else {
+        0i32
+    }
+    let mut enc = result.unwrap(opus.encoder(f, Mono))
+    result.unwrap(opus.set_bitrate(mut enc, 32000))
+    result.unwrap(opus.set_dtx(mut enc, true))
+    result.unwrap(opus.set_packet_loss_percent(
+        mut enc,
+        if fec || dred || mode == "neural" {
+            10
+        } else {
+            0
+        },
+    ))
+    result.unwrap(opus.set_fec(mut enc, fec))
+    result.unwrap(opus.set_dred_duration(mut enc, depth))
+    let delay = result.unwrap(opus.lookahead(mut enc))
+    let decoder = result.unwrap(voip.decoder(f, Mono, VOICE, complexity, fec, depth))
+    let mut wire = zeros(BLOCKS * SLOT)
+    let mut pcm = zeros(VOICE * 4)
+    let mut packet = zeros(SLOT - 1)
+    let mut payload = 0u64
+    let mut redundant = 0u64
+    let parser = result.unwrap(opus.dred_decoder(f))
+    let mut parsed = result.unwrap(opus.dred(f))
+    for k in 0u64 .. BLOCKS {
+        for i in 0u64 .. VOICE {
+            put32(mut pcm, i, reference(source, speaker, k * VOICE + i))
+        }
+        let n = result.unwrap(opus.encode_f32(mut enc, pcm, mut packet))
+        payload += n
+        wire[k * SLOT] = int.narrow(n)
+        let data = list.slice(packet, 0, n)
+        list.copy_from_slice(mut wire, k * SLOT + 1, data)
+        if dred {
+            let span = result.unwrap(opus.dred_parse(parser, mut parsed, data, 4800))
+            if span.available > 0 {
+                redundant += 1
+            }
+        }
+    }
+    Talker(
+        wire: take wire,
+        decoder: take decoder,
+        queue: queue(48000, VOICE, SLOT),
+        lookahead: delay,
+        payload: payload,
+        redundant: redundant,
+    )
+}
+
+// Fixed schedule shared by all codec modes. Sequence 0 always arrives.
+fn arrivals(speakers: u64) -> List[(u64, u64, u64)] {
+    let mut events: List[(u64, u64, u64)] = list.new()
+    for k in 0u64 .. BLOCKS {
+        for s in 0u64 .. speakers {
+            let phase = (k + s * 13) % 100
+            if k > 0
+                && (
+                    phase == 8
+                        || phase == 24
+                        || (phase >= 40 && phase < 43)
+                        || (phase >= 80 && phase < 85)
+                ) {
+                continue
+            }
+            let jitter = if k > 0 && phase == 15 {
+                85u64
+            } else if k > 0 && phase == 58 {
+                34u64
+            } else {
+                2 + (k * 17 + s * 7) % 14
+            }
+            list.push(mut events, (k * PERIOD + jitter * MS, s, k))
+        }
+    }
+    list.sort_ordered(mut events)
+    take events
+}
+
+fn deliver(mut t: Talker, k: u64, arrival: u64) {
+    let at = k * SLOT
+    let n: u64 = int.widen(t.wire[at])
+    let data = list.slice(t.wire, at + 1, at + 1 + n)
+    let frame = playout.Frame(
+        epoch: 0,
+        sequence: k,
+        time: k * VOICE,
+        arrival_ns: arrival,
+        start: k == 0,
+        silence: n == 1,
+    )
+    let _ = result.unwrap(playout.admit(mut t.queue, frame, data))
+}
+
+fn render(mut t: Talker, now: u64, deadline: u64, mut pcm: Bytes) -> playout.Played {
+    let callbacks = voip.codec(t.decoder)
+    let budget = playout.Budget(deadline_ns: deadline, recovery_ns: 10000000)
+    option
+        .unwrap(result
+        .unwrap(playout.play_due(mut t.queue, mut t.decoder, callbacks, now, budget, mut pcm)))
+}
+
+fn snr(source: Bytes, mix: Bytes, speakers: u64, lookahead: u64) -> i64 {
+    let mut signal: f64 = 0.0
+    let mut noise: f64 = 0.0
+    for i in lookahead .. VOICE * BLOCKS {
+        let mut clean: f64 = 0.0
+        for s in 0u64 .. speakers {
+            clean += reference(source, s, i - lookahead)
+        }
+        let error = clean - read32(mix, i)
+        signal += clean * clean
+        noise += error * error
+    }
+    result.unwrap(float.to_int(10000.0 * std.float.log10(signal / noise)))
+}
+
+type Samples: shareable + cross {
+    index: u64,
+    pcm: Bytes
+}
+
+fn mix_block(ready: Bytes, speakers: u64, k: u64, mut mix: Bytes) noalloc {
+    for i in 0u64 .. VOICE {
+        let mut sum: f64 = 0.0
+        for s in 0u64 .. speakers {
+            sum += read32(ready, s * VOICE + i)
+        }
+        put32(mut mix, k * VOICE + i, sum)
+    }
+}
+
+fn mix_stream(
+    take job: (Clock, u64, u64, core.Reader[Samples], core.Reader[Samples]),
+) -> (Bytes, u64, u64, u64) waits {
+    let (clk, start, speakers, take even, take odd) = take job
+    let mut mix = zeros(VOICE * BLOCKS * 4)
+    let mut underruns = 0u64
+    let mut missed = 0u64
+    let mut slowest = 0u64
+    for k in 0u64 .. BLOCKS {
+        let deadline = start + START + (k + 1) * PERIOD
+        host.sleep_until(clk, deadline - RENDER)
+        let began = host.mono_ns(clk)
+        let input = if k % 2 == 0 {
+            posted.read(even)
+        } else {
+            posted.read(odd)
+        }
+        if input.value.index == k {
+            mix_block(input.value.pcm, speakers, k, mut mix)
+        } else {
+            underruns += 1
+        }
+        let end = host.mono_ns(clk)
+        slowest = order.max(slowest, end - began)
+        if end > deadline {
+            missed += 1
+        }
+    }
+    (take mix, underruns, missed, slowest)
+}
+
+fn boundary(input: Stdin, out: Stdout, label: String) waits {
+    result.unwrap(stdout.write_line(out, label))
+    let mut ack: Bytes = list.with_capacity(1)
+    assert(result.unwrap(stdin.read(input, mut ack, Never)) == 1)
+}
+
+fn voice(
+    tasks: Tasks,
+    loan: Cores,
+    f: Foreign[opus.Opus],
+    clk: Clock,
+    out: Stdout,
+    input: Stdin,
+    source: Bytes,
+    mode: String,
+    speakers: u64,
+) waits {
+    let events = arrivals(speakers)
+    let mut talkers: List[Talker] = list.new()
+    let mut payload = 0u64
+    let mut redundant = 0u64
+    for s in 0u64 .. speakers {
+        let t = prepare(f, source, s, mode)
+        payload += t.payload
+        redundant += t.redundant
+        list.push(mut talkers, take t)
+    }
+    let lookahead = talkers[0].lookahead
+    let mut pcm = zeros(VOICE * 4)
+    let (
+        take publisher,
+        take reader,
+    ) = posted.new(shared.new(Samples(index: BLOCKS, pcm: list.new())))
+    let (take odd_tx, take odd) = posted.new(shared.new(Samples(index: BLOCKS, pcm: list.new())))
+    let mut decode: List[u64] = list.with_capacity(BLOCKS)
+    let mut work: List[u64] = list.with_capacity(BLOCKS)
+    let mut misses = 0u64
+    let mut concealed = 0u64
+    let mut recovered = 0u64
+    let mut attempted = 0u64
+    let mut next = 0u64
+    let mut arrival_lag = 0u64
+    boundary(input, out, "start")
+    let start = host.mono_ns(clk) + 10 * MS
+    let mixer = result
+        .unwrap(task.spawn_unit_on(
+        tasks,
+        loan,
+        bytes 8388608,
+        (clk, start, speakers, take reader, take odd),
+        mix_stream,
+    ))
+    for k in 0u64 .. BLOCKS {
+        let due = start + START + k * PERIOD
+        while next < list.len(events) && start + events[next].0 <= due {
+            let (at, s, seq) = events[next]
+            host.sleep_until(clk, start + at)
+            let now = host.mono_ns(clk)
+            arrival_lag = order.max(arrival_lag, int.saturating_sub(now, start + at))
+            deliver(mut talkers[s], seq, now)
+            next += 1
+        }
+        host.sleep_until(clk, due)
+        let began = host.mono_ns(clk)
+        let mut ready = zeros(VOICE * speakers * 4)
+        for s in 0u64 .. speakers {
+            let frame = render(mut talkers[s], host.mono_ns(clk), due + PERIOD - RENDER, mut pcm)
+            assert(frame.sequence == k)
+            match frame.source {
+                Concealed => {
+                    concealed += 1
+                },
+                Recovered => {
+                    recovered += 1
+                },
+                Attempted => {
+                    attempted += 1
+                },
+                _ => {},
+            }
+            list.copy_from_slice(mut ready, s * VOICE * 4, pcm)
+        }
+        let decoded = host.mono_ns(clk)
+        let block = shared.new(Samples(index: k, pcm: take ready))
+        if k % 2 == 0 {
+            let _ = posted.publish(publisher, take block)
+        } else {
+            let _ = posted.publish(odd_tx, take block)
+        }
+        let end = host.mono_ns(clk)
+        list.push(mut decode, decoded - began)
+        list.push(mut work, end - began)
+        if end > due + PERIOD - RENDER {
+            misses += 1
+        }
+    }
+    let (take mix, underruns, render_misses, max_render) = result.unwrap(task.join(take mixer))
+    boundary(input, out, "end")
+    let mut late = 0u64
+    let mut reordered = 0u64
+    let mut skipped = 0u64
+    for s in 0u64 .. speakers {
+        assert(talkers[s].lookahead == lookahead)
+        let stats = playout.stats(talkers[s].queue)
+        late += stats.late
+        reordered += stats.reordered
+        skipped += stats.out_of_time
+    }
+    list.sort_ordered(mut decode)
+    list.sort_ordered(mut work)
+    assert(underruns < BLOCKS)
+    let score = snr(source, mix, speakers, lookahead)
+    let mut row = string.from(
+        "blocks=\(BLOCKS) speakers=\(speakers) wire_bytes=\(BLOCKS * SLOT * speakers) payload_bytes=\(payload) lookahead=\(lookahead) delay_ns=\(START + PERIOD)",
+    )
+    string.push(
+        mut row, " delivered=\(next) late=\(late) reordered=\(reordered) max_lag_ns=\(arrival_lag) dred_packets=\(redundant)",
+    )
+    string.push(
+        mut row, " concealed=\(concealed) recovered=\(recovered) attempted=\(attempted) skipped=\(skipped) deadline_misses=\(misses) underruns=\(underruns) render_misses=\(render_misses) render_max_ns=\(max_render)",
+    )
+    string.push(
+        mut row, " decode_p50_ns=\(decode[124]) decode_p95_ns=\(decode[237]) decode_p99_ns=\(decode[247]) decode_max_ns=\(decode[249])",
+    )
+    string.push(
+        mut row, " block_p50_ns=\(work[124]) block_p95_ns=\(work[237]) block_p99_ns=\(work[247]) block_max_ns=\(work[249]) snr_mdb=\(score)\n",
+    )
+    result.unwrap(stdout.write(out, row))
+}

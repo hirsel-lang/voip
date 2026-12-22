@@ -40,6 +40,13 @@ pkg_v1.Lock(
             ),
             edges: ["std@1"],
         )),
+        ("hirsel.ai/playout_bench@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "bench",
+            ),
+            edges: ["hirsel.ai/opus_dnn@1", "hirsel.ai/playout@1", "hirsel.ai/voip@1", "std@1"],
+        )),
         ("hirsel.ai/rtp@1", LockRow(
             kind: Published(
                 version: "1.0.3",

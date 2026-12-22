@@ -7,7 +7,7 @@ pkg_v1.Package(
     ),
     topics: Some(["audio", "voip", "jitter", "playout", "realtime"]),
     charge: ChargeV1,
-    sources: [("playout.hirsel", "playout")],
+    sources: [("playout.hirsel", "playout"), ("timing.hirsel", "playout")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
         sources: [("laws.hirsel", "laws")],

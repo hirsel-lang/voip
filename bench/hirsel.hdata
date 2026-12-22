@@ -1,0 +1,41 @@
+pkg_v1.Package(
+    name: "hirsel.ai/playout_bench",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("neteq.hirsel", "main"), ("voice.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "playout",
+            Path(package: "hirsel.ai/playout", major: 1, path: "../playout", authority: []),
+        ),
+        ("voip", Path(package: "hirsel.ai/voip", major: 1, path: "..", authority: [Foreign])),
+        (
+            "opus",
+            Published(
+                package: "hirsel.ai/opus_dnn",
+                major: 1,
+                root: "sha256:76c17504c1a78dce5101909d1fe0171aa758eb2ad98690b74483e2d7e517901b",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/opus",
+                    rev: "a48e8ca25699c51bca04d11d704555a6e0fd1097",
+                    reference: Some("refs/heads/main"),
+                    dir: Some("opus_dnn"),
+                ),
+                authority: [Foreign],
+            ),
+        ),
+    ],
+    build: Some(Build(root_limit: Some(536870912))),
+    program: Some(Program(
+        grants: Some([
+            Tasks,
+            Cores(1),
+            Stdin,
+            Clock,
+            Stdout,
+            Foreign("hirsel.ai/opus_dnn@1/opus_dnn/Opus"),
+        ]),
+    )),
+)

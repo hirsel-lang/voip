@@ -90,6 +90,9 @@ pub opaque type Playout {
     wait_ns: u64,
     jitter_ns: u64,
     latest: Option[Arrival],
+    anchor: Option[Arrival],
+    stats: Stats,
+    remainder: i64,
     started: bool,
     settled: bool,
     fresh: bool,
@@ -131,6 +134,9 @@ pub fn new(config: Config) -> Result[Playout, Refusal] {
         wait_ns: config.min_wait_ns,
         jitter_ns: 0,
         latest: None,
+        anchor: None,
+        stats: empty_stats(),
+        remainder: 0,
         started: false,
         settled: false,
         fresh: true,
@@ -148,6 +154,9 @@ fn begin(mut p: Playout, epoch: u64) noalloc {
     p.jitter_ns = 0
     p.wait_ns = p.config.min_wait_ns
     p.latest = None
+    p.anchor = None
+    p.stats = empty_stats()
+    p.remainder = 0
     p.started = false
     p.settled = false
     p.fresh = true
@@ -262,10 +271,12 @@ fn consistent(p: Playout, position: u64, time: u64) -> bool noalloc {
 // RFC 3550 interarrival variation over the packets that advance the stream. A pause says
 // nothing about the network, so its first packet only starts a new measurement.
 fn measure(mut p: Playout, frame: Frame, now_ns: u64) noalloc {
+    estimate(mut p, frame)
     if let Some(latest) = p.latest {
         if !frame.start {
             let samples = frame.time - latest.time
-            let sent = int.saturating_mul(samples, 1000000000) / p.config.format.rate
+            let sent = int.saturating_mul(samples, ns_per_second(p.stats.drift_ppm))
+                / p.config.format.rate
             let arrived = now_ns - latest.at_ns
             let variation = order.max(sent, arrived) - order.min(sent, arrived)
             p.jitter_ns = if variation >= p.jitter_ns {
@@ -306,6 +317,7 @@ pub fn admit(mut p: Playout, frame: Frame, packet: Bytes) -> Result[Admission, R
     let position = match place(p, frame.sequence) {
         Outside => return Error(Window),
         Late => {
+            p.stats.late += 1
             p.now_ns = now_ns
             return Ok(Late)
         },
@@ -333,7 +345,10 @@ pub fn admit(mut p: Playout, frame: Frame, packet: Bytes) -> Result[Admission, R
         }
         p.highest = position
         measure(mut p, frame, now_ns)
-    } else if position < p.next {
+    } else {
+        p.stats.reordered += 1
+    }
+    if position < p.next {
         let since = p.since_ns
         for i in position + 1 .. p.next {
             put(mut p, i, Missing(since))
@@ -383,6 +398,44 @@ pub fn play[D, E](
     now_ns: u64,
     mut pcm: Bytes,
 ) -> Result[Option[Played], Error[E]] {
+    play_until(mut p, mut decoder, codec, now_ns, Budget(deadline_ns: END, recovery_ns: 0), mut pcm)
+}
+
+/// The worker supplies its monotonic start time and a bound for one recovery attempt.
+/// Include packet inspection and leave time for fallback concealment in the bound.
+pub fn play_until[D, E](
+    mut p: Playout,
+    mut decoder: D,
+    codec: Codec[D, E],
+    now_ns: u64,
+    budget: Budget,
+    mut pcm: Bytes,
+) -> Result[Option[Played], Error[E]] {
+    advance(mut p, mut decoder, codec, now_ns, budget, false, mut pcm)
+}
+
+/// At the producer's fixed cadence, commit a missing frame even if no later
+/// packet has arrived. Use only after startup, while the sender is active.
+pub fn play_due[D, E](
+    mut p: Playout,
+    mut decoder: D,
+    codec: Codec[D, E],
+    now_ns: u64,
+    budget: Budget,
+    mut pcm: Bytes,
+) -> Result[Option[Played], Error[E]] {
+    advance(mut p, mut decoder, codec, now_ns, budget, true, mut pcm)
+}
+
+fn advance[D, E](
+    mut p: Playout,
+    mut decoder: D,
+    codec: Codec[D, E],
+    now_ns: u64,
+    budget: Budget,
+    due: bool,
+    mut pcm: Bytes,
+) -> Result[Option[Played], Error[E]] {
     if now_ns < p.now_ns {
         return Error(Clock)
     }
@@ -391,7 +444,27 @@ pub fn play[D, E](
     }
     p.now_ns = now_ns
     if !ready(p, now_ns) {
-        return Ok(None)
+        if !due || !p.settled || p.next == END {
+            return Ok(None)
+        }
+        if p.next > p.highest {
+            let last = option.unwrap(p.played)
+            if last > END - p.config.frame_samples {
+                return Ok(None)
+            }
+            p.highest = p.next
+            let time = last + p.config.frame_samples
+            p.played = Some(time)
+            p.next += 1
+            p.stats.missing += 1
+            codec.conceal(mut decoder, mut pcm) ?=> |take e| Codec(e)
+            return Ok(Some(Played(
+                epoch: p.epoch,
+                sequence: p.highest,
+                time: time,
+                source: Concealed,
+            )))
+        }
     }
     if p.fresh {
         codec.reset(mut decoder) ?=> |take e| Codec(e)
@@ -429,7 +502,14 @@ pub fn play[D, E](
             }
             let back = cover.time - time
             p.played = Some(time)
-            let recovery: Recovery = if back <= codec.recovery_samples {
+            p.stats.missing += 1
+            let eligible = back <= codec.recovery_samples
+            let fits = now_ns <= budget.deadline_ns
+                && budget.recovery_ns <= budget.deadline_ns - now_ns
+            if eligible && !fits {
+                p.stats.out_of_time += 1
+            }
+            let recovery: Recovery = if eligible && fits {
                 let data = stored(p, at, cover.length)
                 codec.recover(mut decoder, data, back, mut pcm) ?=> |take e| Codec(e)
             } else {

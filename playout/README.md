@@ -47,9 +47,36 @@ time. See the [Opus adapter](../voip.hirsel) for a complete caller.
 held the lost audio. `Concealed` is a guess from the audio before it.
 
 The wait for a missing packet follows the measured arrival variation, between
-`min_wait_ns` and `max_wait_ns`. `play` returns frames as soon as they are in
-order, so the caller paces the output. It does not stretch or shorten audio, and
-it does not fill an output that runs dry while no later packet has arrived.
+`min_wait_ns` and `max_wait_ns`. `stats` reports forward clock drift in ppm,
+reordered admissions, late arrivals, missing packets, recovery attempts skipped
+for lack of time and positions skipped on rejoin. A late packet can refer to an
+already counted missing position. Avoid adding those counts together.
+
+## Scheduling a producer
+
+Use `play` for untimed draining. For live output call `play_until` from the
+decoder worker with a fresh monotonic timestamp and a `Budget`. Set
+`deadline_ns` to the latest acceptable completion time and `recovery_ns` to
+the caller's bound for inspection, recovery and possible fallback. A covering
+packet must be present already. An attempt can start when the whole bound
+fits, including an exact fit. The library cannot interrupt a slow callback.
+
+Use `play_due` once per scheduled position on an active fixed-cadence stream.
+After startup it commits concealment even without a following packet. Stop
+calling it when the sender pauses. For an explicit discontinuity after a
+stall, `rejoin` abandons the backlog and resets the decoder before playing
+the newest held packet. It returns the number of skipped positions.
+
+For clock correction call `pace` once per decoded buffer. Supply a separate
+destination with room for at least `ceil(1.12 * frame_samples)` sample frames
+and a correction limit in ppm. Use the returned count when publishing PCM.
+The estimate compares at least one second of media with forward arrivals
+and ignores reordered packets. Positive drift stretches playback. Linear
+interpolation keeps both endpoints, carries fractional samples between calls
+and changes pitch slightly. Only the producer does this work.
+
+The [workload commands](../bench/README.md) exercise both clock directions,
+burst loss and a separate mixer with one or six talkers.
 
 ```sh
 hirsel test playout --all --locked \

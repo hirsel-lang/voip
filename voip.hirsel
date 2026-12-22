@@ -70,7 +70,7 @@ type Redundancy {
     samples: u64
 }
 
-type Decoding {
+pub opaque type Decoding {
     decoder: opus.Decoder,
     dred: Option[Redundancy],
     fec: bool,
@@ -180,6 +180,34 @@ fn initial_index(stream: Stream) -> u64 {
     ((int.widen(stream.first_roc) : u64) << 16) + int.widen(stream.first_sequence)
 }
 
+/// Contained Opus decoder for an admitted stream with its own transport.
+pub fn decoder(
+    f: Foreign[opus.Opus],
+    channels: opus.Channels,
+    frame_samples: u64,
+    complexity: i32,
+    fec: bool,
+    dred_frames: i32,
+) -> Result[Decoding, opus.Error] {
+    if !opus.is_valid_frame_samples(frame_samples)
+        || dred_frames < 0
+        || dred_frames > opus.DRED_MAX_DURATION_FRAMES {
+        return Error(BadArg)
+    }
+    let mut decoder = opus.decoder(f, channels)?
+    opus.set_decoder_complexity(mut decoder, complexity)?
+    let dred = if dred_frames == 0 {
+        None
+    } else {
+        let model = opus.dred_decoder(f)?
+        let parsed = opus.dred(f)?
+        let frames: u32 = int.narrow(dred_frames)
+        let samples = 480 * (int.widen(frames) : u64)
+        Some(Redundancy(decoder: take model, parsed: take parsed, samples: samples))
+    }
+    Ok(Decoding(decoder: take decoder, dred: take dred, fec: fec, frame_samples: frame_samples))
+}
+
 pub fn receiver(
     f: Foreign[opus.Opus],
     stream: Stream,
@@ -192,17 +220,15 @@ pub fn receiver(
         || config.dred_frames > opus.DRED_MAX_DURATION_FRAMES {
         return Error(Config)
     }
-    let mut decoder = opus.decoder(f, stream.channels) ?=> |e| Opus(e)
-    opus.set_decoder_complexity(mut decoder, config.complexity) ?=> |e| Opus(e)
-    let dred = if config.dred_frames == 0 {
-        None
-    } else {
-        let model = opus.dred_decoder(f) ?=> |e| Opus(e)
-        let parsed = opus.dred(f) ?=> |e| Opus(e)
-        let frames: u32 = int.narrow(config.dred_frames)
-        let samples = 480 * (int.widen(frames) : u64)
-        Some(Redundancy(decoder: take model, parsed: take parsed, samples: samples))
-    }
+    let decoding = decoder(
+        f,
+        stream.channels,
+        stream.frame_samples,
+        config.complexity,
+        config.fec,
+        config.dred_frames,
+    )
+        ?=> |e| Opus(e)
     let mut crypto = take security
     srtp.receive_from(mut crypto, stream.ssrc, stream.first_roc, stream.first_sequence, 0)
         ?=> |take e| Srtp(e)
@@ -219,12 +245,7 @@ pub fn receiver(
     Ok(Receiver(
         stream: stream,
         crypto: take crypto,
-        decoding: Decoding(
-            decoder: take decoder,
-            dred: take dred,
-            fec: config.fec,
-            frame_samples: stream.frame_samples,
-        ),
+        decoding: take decoding,
         playout: take queue,
         highest_index: initial_index(stream),
     ))
@@ -296,7 +317,7 @@ pub fn receive(mut rx: Receiver, take datagram: Bytes, now_us: u64) -> Result[()
     Ok(())
 }
 
-fn codec(d: Decoding) -> playout.Codec[Decoding, opus.Error] noalloc {
+pub fn codec(d: Decoding) -> playout.Codec[Decoding, opus.Error] noalloc {
     let fec = if d.fec {
         d.frame_samples
     } else {
