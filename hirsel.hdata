@@ -51,7 +51,7 @@ pkg_v1.Package(
                     reference: Some("refs/heads/main"),
                     dir: Some("opus_dnn"),
                 ),
-                authority: [],
+                authority: [Foreign],
             ),
         ),
         (
