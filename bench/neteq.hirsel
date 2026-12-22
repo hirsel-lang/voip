@@ -194,6 +194,7 @@ pub fn main(
     clk: Clock,
     out: Stdout,
     f: Foreign[opus.Opus],
+    contained: Foreign[standard.Opus],
 ) -> Result[(), Exit] waits {
     let mode = option.unwrap(args.get(argv, 0))
     let source = fixture(input)
@@ -204,13 +205,17 @@ pub fn main(
             _ => return Error(Exit(status: 2)),
         }
         neteq(clk, out, source, duration, mode)
-    } else if mode == "plain" || mode == "fec" || mode == "neural" || mode == "dred" {
+    } else if mode == "plain"
+        || mode == "fec"
+        || mode == "neural"
+        || mode == "dred"
+        || paired(mode) {
         let speakers = match args.get(argv, 1) {
             Some("1") => 1u64,
             Some("6") => 6u64,
             _ => return Error(Exit(status: 2)),
         }
-        voice(tasks, loan, f, clk, out, input, source, mode, speakers)
+        voice(tasks, loan, f, contained, clk, out, input, source, mode, speakers)
     } else {
         return Error(Exit(status: 2))
     }

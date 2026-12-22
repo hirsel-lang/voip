@@ -1,0 +1,114 @@
+//! Native 48 kHz Opus for offline playout. Live traffic stays on the contained decoder.
+
+type State {
+    decoder: opus.Decoder,
+    work: opus.Scratch,
+    layout: opus.Packet,
+    pcm: List[f32]
+}
+
+pub opaque type Decoder {
+    state: Box[State],
+    samples: u64,
+    fec: bool
+}
+
+/// Prepare one decoder for a fixed number of samples per channel.
+pub fn new(mode: opus.Channels, samples: u64, fec: bool) -> Result[Decoder, opus.Error] {
+    if samples == 0 || samples > opus.MAX_SAMPLES || samples % 120 != 0 {
+        return Error(BadDuration)
+    }
+    let channels = if mode == Mono {
+        1u64
+    } else {
+        2u64
+    }
+    let mut pcm: List[f32] = list.with_capacity(samples * channels)
+    list.fill(mut pcm, samples * channels, 0.0)
+    let state = State(
+        decoder: opus.decoder(mode),
+        work: opus.scratch(),
+        layout: opus.packet(),
+        pcm: take pcm,
+    )
+    Ok(Decoder(state: box.new(take state), samples: samples, fec: fec))
+}
+
+fn write_pcm(samples: List[f32], mut dst: Bytes) noalloc {
+    for i in 0u64 .. list.len(samples) {
+        list.set_word_le(mut dst, i * 4, float.to_bits32(samples[i]))
+    }
+}
+
+fn decode(
+    mut d: Decoder,
+    packet: View[Bytes],
+    mut dst: Bytes,
+) -> Result[playout.Decoded, opus.Error] noalloc {
+    if list.len(dst) != 4 * list.len(d.state.pcm) {
+        return Error(BufferTooSmall)
+    }
+    // Reject a duration mismatch before the packet can advance decoder history.
+    if opus.parse(mut d.state.layout, packet) != Ok(d.samples) {
+        return Ok(Damaged)
+    }
+    match opus.decode(mut d.state.decoder, mut d.state.work, packet, mut d.state.pcm) {
+        Ok(_) => {
+            write_pcm(d.state.pcm, mut dst)
+            Ok(Whole)
+        },
+        Error(InvalidPacket) => Ok(Damaged),
+        Error(e) => Error(e),
+    }
+}
+
+fn conceal(mut d: Decoder, mut dst: Bytes) -> Result[(), opus.Error] noalloc {
+    if list.len(dst) != 4 * list.len(d.state.pcm) {
+        return Error(BufferTooSmall)
+    }
+    let _ = opus.conceal(mut d.state.decoder, mut d.state.work, d.samples, mut d.state.pcm)?
+    write_pcm(d.state.pcm, mut dst)
+    Ok(())
+}
+
+fn recover(
+    mut d: Decoder,
+    packet: View[Bytes],
+    back: u64,
+    mut dst: Bytes,
+) -> Result[playout.Recovery, opus.Error] noalloc {
+    if !d.fec || back != d.samples || opus.parse(mut d.state.layout, packet) != Ok(d.samples) {
+        return Ok(Unavailable)
+    }
+    if list.len(dst) != 4 * list.len(d.state.pcm) {
+        return Error(BufferTooSmall)
+    }
+    match opus.recover(mut d.state.decoder, mut d.state.work, packet, back, mut d.state.pcm) {
+        Ok(_) => {
+            write_pcm(d.state.pcm, mut dst)
+            Ok(Attempted)
+        },
+        Error(InvalidPacket) => Ok(Unavailable),
+        Error(e) => Error(e),
+    }
+}
+
+fn reset(mut d: Decoder) -> Result[(), opus.Error] noalloc {
+    opus.reset(mut d.state.decoder)
+    Ok(())
+}
+
+pub fn codec(d: Decoder) -> playout.Codec[Decoder, opus.Error] noalloc {
+    playout.Codec(
+        max_steps: 2,
+        recovery_samples: if d.fec {
+            d.samples
+        } else {
+            0
+        },
+        decode: decode,
+        conceal: conceal,
+        recover: recover,
+        reset: reset,
+    )
+}

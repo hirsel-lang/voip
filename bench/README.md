@@ -14,6 +14,7 @@ python3 bench/run.py "$PCM" ppm quick
 python3 bench/run.py "$PCM" bursts quick
 python3 bench/run.py "$PCM" dred 6
 python3 bench/run.py "$PCM" voice
+python3 bench/run.py "$PCM" compare
 python3 bench/run.py "$PCM" all
 ```
 
@@ -80,3 +81,38 @@ PLC with the same status, so its attempts remain separate. `snr_mdb` is
 the mix signal-to-noise ratio in thousandths of a dB against the source sum
 aligned by codec lookahead. It is a waveform comparison. Perceptual scores,
 listening and physical device latency require separate measurements.
+
+## Native and contained decoders
+
+`compare` runs six speakers in four arms, pairing `contained-plain` with
+`native-plain` and `native-fec` with `contained-fec`. Each arm can also run
+individually, for example `python3 bench/run.py "$PCM" native-fec 6`.
+The 32 kHz NetEq schedules remain separate. This comparison uses the 48 kHz
+voice workload above with the same fixture, 32 kbit/s slots and 80 ms delay.
+
+Both decoders come from [the same Opus revision](https://github.com/hirsel-lang/opus/tree/cd82b876af847c9ebb5d6182d0650bccd61959e7).
+The native arm uses [opus_playout](../opus_playout/README.md) and the
+contained arm uses `hirsel.ai/opus_native` (libopus 1.5.2). All arms use
+the same contained encoder. Before timing, the runner hashes all 120,000
+wire bytes per six-speaker arm. It rejects different inputs within a pair
+and checks lookahead and output delay across arms. Wake times are measured
+independently, so compare late packets and budget skips too.
+
+The runner preallocates PCM buffers and checks each paired `play_due` call
+under `bound bytes 0`. Admission is checked `noalloc`. The bound covers
+Hirsel playout and decode, including FEC and concealment. It excludes
+preparation, immutable publication to the mixer and memory managed inside
+foreign code. The native callbacks are also compiler-checked `noalloc`.
+
+A shared Linux i9-13900 release run with a separate in-memory mixer produced
+the following results. Each arm ran 250 blocks with 312 samples of codec
+lookahead. Every arm saw 14 late packets, zero skipped recovery attempts,
+zero deadline misses and zero underruns. This is a sample from a shared
+machine with other builds running. It establishes no device latency bound.
+
+| Decoder | Mode | Process CPU per 5 s | Max producer block | Explicit PLC | FEC attempted |
+|---|---|---:|---:|---:|---:|
+| Contained | Plain | 122.8 ms | 0.449 ms | 3,300 speaker-ms | 0 |
+| Native | Plain | 204.7 ms | 0.955 ms | 3,300 speaker-ms | 0 |
+| Contained | FEC | 129.5 ms | 0.487 ms | 1,840 speaker-ms | 1,460 speaker-ms |
+| Native | FEC | 227.2 ms | 1.055 ms | 1,840 speaker-ms | 1,460 speaker-ms |

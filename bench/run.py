@@ -14,6 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 SHA256 = "6f4061c17d9037d284cb5eaec9697d2fb28ce179658fc32ac19bfeca25489f8b"
 NETEQ = ("0_Pl_0_Drift", "10_Pl_10_Drift")
 VOICE = ("plain", "fec", "neural", "dred")
+PAIRED = ("contained-plain", "native-plain", "native-fec", "contained-fec")
+PACED = (*VOICE, *PAIRED)
 
 
 def schedule(mode, length):
@@ -44,7 +46,14 @@ def run(binary, pcm, mode, size):
             proc.stdin.write(pcm[:640000])
             proc.stdin.flush()
             extra = {}
-            if mode in VOICE:
+            if mode in PAIRED:
+                # The worker sends each padded slot before starting its clocks.
+                length = 250 * 80 * int(size)
+                wire = proc.stdout.read(length)
+                if len(wire) != length:
+                    raise RuntimeError(f"{mode} incomplete input stream")
+                extra["wire_sha256"] = hashlib.sha256(wire).hexdigest()
+            if mode in PACED:
                 times = []
                 queued = []
                 for marker in (b"start", b"end"):
@@ -66,21 +75,28 @@ def run(binary, pcm, mode, size):
         for key, expected in schedule(mode, size).items():
             if row[key] != expected:
                 raise RuntimeError(f"{mode} {key} {row[key]} expected {expected}")
-    if mode in VOICE:
+    if mode in PACED:
         if row["blocks"] != 250 or row["speakers"] != int(size):
             raise RuntimeError("incomplete voice run")
         if row["wire_bytes"] != row["blocks"] * 80 * int(size):
             raise RuntimeError("unmatched wire rate")
         if mode == "dred" and not row["recovered"]:
             raise RuntimeError("no DRED recovery exercised")
+        if mode in PAIRED:
+            if row["decode_funded_bytes"] or not row["concealed"]:
+                raise RuntimeError("unexpected allocation or no loss handling")
+            if bool(row["attempted"]) != mode.endswith("-fec"):
+                raise RuntimeError("unexpected FEC coverage")
+            extra["concealed_ms"] = row["concealed"] * 20
+            extra["fec_attempt_ms"] = row["attempted"] * 20
     print(json.dumps(dict(mode=mode, size=size, **row, **extra)), flush=True)
-    return row
+    return {**row, **extra}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixture", type=Path)
-    parser.add_argument("mode", choices=(*NETEQ, "ppm", "bursts", "voice", *VOICE, "all"))
+    parser.add_argument("mode", choices=(*NETEQ, "ppm", "bursts", "voice", *PACED, "compare", "all"))
     parser.add_argument("size", nargs="?", choices=("full", "quick", "1", "6"))
     args = parser.parse_args()
     pcm = args.fixture.read_bytes()
@@ -89,27 +105,34 @@ def main():
     if args.mode == "all":
         cases = [(m, size) for size in ("quick", "full") for m in NETEQ]
         cases += [("ppm", "quick"), ("bursts", "quick")]
-    elif args.mode == "voice":
+    elif args.mode in ("voice", "compare"):
         cases = []
     else:
-        valid = ("1", "6") if args.mode in VOICE else ("quick", "full")
+        valid = ("1", "6") if args.mode in PACED else ("quick", "full")
         if args.size not in valid:
             parser.error(f"{args.mode} needs one of {valid}")
         cases = [(args.mode, args.size)]
+    if args.mode in ("all", "voice", "compare") and args.size is not None:
+        parser.error("matrix takes no size")
     if args.mode in ("all", "voice"):
-        if args.size is not None:
-            parser.error("matrix takes no size")
         cases += [(m, n) for n in ("1", "6") for m in VOICE]
+    if args.mode in ("all", "compare"):
+        cases += [(m, "6") for m in PAIRED]
     with tempfile.TemporaryDirectory(dir=ROOT) as temp:
         binary = Path(temp) / "playout-bench"
         subprocess.run([os.environ.get("HIRSEL", "hirsel"), "build", "bench",
                         "--release", "--locked", "-o", str(binary.relative_to(ROOT))],
                        cwd=ROOT, check=True, stdout=sys.stderr)
         delays = set()
+        streams = {}
         for mode, size in cases:
             row = run(binary, pcm, mode, size)
-            if mode in VOICE:
+            if mode in PACED:
                 delays.add((row["lookahead"], row["delay_ns"]))
+            if mode in PAIRED:
+                kind = mode.split("-")[1]
+                if streams.setdefault(kind, row["wire_sha256"]) != row["wire_sha256"]:
+                    raise RuntimeError(f"codec inputs differ for {kind}")
         if len(delays) > 1:
             raise RuntimeError("unmatched codec lookahead or playout delay")
 

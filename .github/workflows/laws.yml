@@ -21,11 +21,15 @@ jobs:
       paths: |-
         .
         playout
+        opus_playout
         bench
       tests: |-
         . --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
         playout --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
+        opus_playout --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus
       required: |-
+        hirsel.ai/opus_playout@0/laws/callbacks_match_direct_decode_through_burst_dtx_and_restart
+        hirsel.ai/opus_playout@0/laws/wrong_duration_conceals_once_without_leaking_pcm
         hirsel.ai/playout@1/laws/a_cover_must_arrive_and_fit_before_the_deadline
         hirsel.ai/playout@1/laws/drift_changes_sign_without_cutting_the_final_sample
         hirsel.ai/playout@1/laws/dtx_and_loss_match_the_reference_decoder
@@ -47,4 +51,5 @@ jobs:
       checks: |-
         hirsel build bench --release --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o playout-bench
         hirsel pack playout --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o playout.hpkg
+        hirsel pack opus_playout --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o opus_playout.hpkg
         hirsel pack . --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o voip.hpkg

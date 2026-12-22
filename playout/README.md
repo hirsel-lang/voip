@@ -78,6 +78,10 @@ and changes pitch slightly. Only the producer does this work.
 The [workload commands](../bench/README.md) exercise both clock directions,
 burst loss and a separate mixer with one or six talkers.
 
+For offline Opus replay, [opus_playout](../opus_playout/README.md) supplies
+the four callbacks using the native decoder. Keep live traffic on the
+contained codec. The queue itself has no codec dependency.
+
 ```sh
 hirsel test playout --all --locked \
   --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus

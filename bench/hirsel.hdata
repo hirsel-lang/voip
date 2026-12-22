@@ -7,6 +7,30 @@ pkg_v1.Package(
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         (
+            "opus_playout",
+            Path(
+                package: "hirsel.ai/opus_playout",
+                major: 0,
+                path: "../opus_playout",
+                authority: [],
+            ),
+        ),
+        (
+            "standard",
+            Published(
+                package: "hirsel.ai/opus_native",
+                major: 1,
+                root: "sha256:e8a90c782d8f16d110686d0faa07658a47e86bcde57c6e2b39a92c88c0a492b0",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/opus",
+                    rev: "cd82b876af847c9ebb5d6182d0650bccd61959e7",
+                    reference: Some("refs/heads/main"),
+                    dir: None,
+                ),
+                authority: [Foreign],
+            ),
+        ),
+        (
             "playout",
             Path(package: "hirsel.ai/playout", major: 1, path: "../playout", authority: []),
         ),
@@ -36,6 +60,7 @@ pkg_v1.Package(
             Clock,
             Stdout,
             Foreign("hirsel.ai/opus_dnn@1/opus_dnn/Opus"),
+            Foreign("hirsel.ai/opus_native@1/opus_native/Opus"),
         ]),
     )),
 )

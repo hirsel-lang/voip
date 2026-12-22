@@ -1,0 +1,177 @@
+const FRAME: u64 = 960
+
+fn queue(channels: u64) -> playout.Playout {
+    result
+        .unwrap(playout
+        .new(playout.Config(
+        format: playout.Format(rate: 48000, channels: channels),
+        frame_samples: FRAME,
+        packet_bytes: 400,
+        window: 8,
+        min_wait_ns: 0,
+        max_wait_ns: 0,
+    )))
+}
+
+fn samples(n: u64) -> Bytes {
+    let mut buffer: Bytes = list.new()
+    list.fill(mut buffer, n * 4, 0)
+    take buffer
+}
+
+fn admit(mut p: playout.Playout, epoch: u64, i: u64, now: u64, packet: Bytes) noalloc {
+    let frame = playout.Frame(
+        epoch: epoch,
+        sequence: i,
+        time: i * FRAME,
+        arrival_ns: now,
+        start: i == 0,
+        silence: list.len(packet) == 1,
+    )
+    assert(result.unwrap(playout.admit(mut p, frame, packet)) == Queued)
+}
+
+fn play(
+    mut p: playout.Playout,
+    mut d: opus_playout.Decoder,
+    now: u64,
+    mut pcm: Bytes,
+) -> playout.Played {
+    let callbacks = opus_playout.codec(d)
+    let budget = playout.Budget(deadline_ns: now + 10000000, recovery_ns: 2000000)
+    option.unwrap(result.unwrap(playout.play_due(mut p, mut d, callbacks, now, budget, mut pcm)))
+}
+
+fn equal(pcm: Bytes, expected: List[f32]) {
+    assert(list.len(pcm) == list.len(expected) * 4)
+    for i in 0u64 .. list.len(expected) {
+        assert((list.word_le(pcm, i * 4) : u32) == float.to_bits32(expected[i]))
+    }
+}
+
+/// Check the exact PCM and successor history against one direct native decode per position.
+@test
+fn callbacks_match_direct_decode_through_burst_dtx_and_restart(f: Foreign[standard.Opus]) {
+    let mut enc = result.unwrap(standard.encoder(f, Mono))
+    result.unwrap(standard.set_bitrate(mut enc, 32000))
+    result.unwrap(standard.set_fec(mut enc, true))
+    result.unwrap(standard.set_packet_loss_percent(mut enc, 15))
+    let mut packets: List[Bytes] = list.new()
+    for i in 0u64 .. 12 {
+        let mut signal: Bytes = list.with_capacity(FRAME * 4)
+        for j in 0u64 .. FRAME {
+            let t: f64 = float.from_int(i * FRAME + j)
+            std.codec.put_f32(mut signal, float.narrow(0.3 * std.float.sin(t * 0.042)))
+        }
+        let mut packet: Bytes = list.new()
+        list.fill(mut packet, 400, 0)
+        let n = result.unwrap(standard.encode_f32(mut enc, signal, mut packet))
+        list.truncate(mut packet, n)
+        if i == 8 {
+            list.push(mut packets, b"\x48")
+        } else {
+            list.push(mut packets, take packet)
+        }
+    }
+    for fec in [false, true] {
+        let mut p = queue(1)
+        let mut d = result.unwrap(opus_playout.new(Mono, FRAME, fec))
+        let mut reference = opus.decoder(Mono)
+        let mut scratch = opus.scratch()
+        let mut pcm = samples(FRAME)
+        let mut expected: List[f32] = list.new()
+        list.fill(mut expected, FRAME, 0.0)
+        let mut audible = false
+        let mut next = 0u64
+        for i in 0u64 .. list.len(packets) {
+            if i == 4 || i == 5 {
+                continue
+            }
+            let now = i * 20000000
+            let _ = result.unwrap(
+                bound bytes 0 {
+                    admit(mut p, 0, i, now, packets[i])
+                },
+            )
+            while next <= i {
+                let frame = result.unwrap(
+                    bound bytes 0 {
+                        play(mut p, mut d, now, mut pcm)
+                    },
+                )
+                assert(frame.sequence == next && frame.time == next * FRAME)
+                if next == i {
+                    assert(
+                        result
+                            .unwrap(opus.decode(
+                            mut reference,
+                            mut scratch,
+                            packets[i],
+                            mut expected,
+                        ))
+                            == FRAME,
+                    )
+                    if i == 8 {
+                        assert(frame.source == Silence)
+                    } else {
+                        assert(frame.source == Received)
+                    }
+                } else if next == 5 && fec {
+                    assert(
+                        result
+                            .unwrap(opus.recover(
+                            mut reference,
+                            mut scratch,
+                            packets[i],
+                            FRAME,
+                            mut expected,
+                        ))
+                            == FRAME,
+                    )
+                    assert(frame.source == Attempted)
+                } else {
+                    assert(
+                        result.unwrap(opus.conceal(mut reference, mut scratch, FRAME, mut expected))
+                            == FRAME,
+                    )
+                    assert(frame.source == Concealed)
+                }
+                equal(pcm, expected)
+                if float.gt(float.abs(expected[480]), 0.001) {
+                    audible = true
+                }
+                next += 1
+            }
+        }
+        assert(next == 12 && audible)
+        admit(mut p, 1, 0, 300000000, packets[0])
+        let frame = play(mut p, mut d, 300000000, mut pcm)
+        assert(frame.epoch == 1 && frame.sequence == 0)
+        opus.reset(mut reference)
+        assert(
+            result.unwrap(opus.decode(mut reference, mut scratch, packets[0], mut expected))
+                == FRAME,
+        )
+        equal(pcm, expected)
+    }
+}
+
+@test
+fn wrong_duration_conceals_once_without_leaking_pcm() {
+    let mut p = queue(2)
+    let mut d = result.unwrap(opus_playout.new(Stereo, FRAME, true))
+    let mut pcm = samples(FRAME * 2)
+    let zeros = samples(FRAME * 2)
+    list.fill_slice(mut pcm, 0, FRAME * 8, 255)
+    let _ = result.unwrap(
+        bound bytes 0 {
+            // 10 ms TOC in a fixed 20 ms stream.
+            admit(mut p, 0, 0, 0, b"\x40")
+            let first = play(mut p, mut d, 0, mut pcm)
+            assert(first.source == Concealed && pcm == zeros)
+            admit(mut p, 0, 1, 20000000, b"\x48")
+            let next = play(mut p, mut d, 20000000, mut pcm)
+            assert(next.source == Silence && next.sequence == 1 && pcm == zeros)
+        },
+    )
+}

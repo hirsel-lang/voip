@@ -28,17 +28,33 @@ fn reference(source: Bytes, speaker: u64, index: u64) -> f64 {
     (float.from_int(a) * (1.0 - blend) + float.from_int(b) * blend) / 32768.0
 }
 
+type Decoder = Dnn(voip.Decoding) | Native(opus_playout.Decoder) | Contained(standard.Decoder)
+
+fn paired(mode: String) -> bool {
+    mode == "native-plain"
+        || mode == "native-fec"
+        || mode == "contained-plain"
+        || mode == "contained-fec"
+}
+
 type Talker {
     wire: Bytes,
-    decoder: voip.Decoding,
+    decoder: Decoder,
+    fec: bool,
     queue: playout.Playout,
     lookahead: u64,
     payload: u64,
     redundant: u64
 }
 
-fn prepare(f: Foreign[opus.Opus], source: Bytes, speaker: u64, mode: String) -> Talker {
-    let fec = mode == "fec"
+fn prepare(
+    f: Foreign[opus.Opus],
+    contained: Foreign[standard.Opus],
+    source: Bytes,
+    speaker: u64,
+    mode: String,
+) -> Talker {
+    let fec = mode == "fec" || mode == "native-fec" || mode == "contained-fec"
     let dred = mode == "dred"
     let depth = if dred {
         10i32
@@ -64,7 +80,12 @@ fn prepare(f: Foreign[opus.Opus], source: Bytes, speaker: u64, mode: String) -> 
     result.unwrap(opus.set_fec(mut enc, fec))
     result.unwrap(opus.set_dred_duration(mut enc, depth))
     let delay = result.unwrap(opus.lookahead(mut enc))
-    let decoder = result.unwrap(voip.decoder(f, Mono, VOICE, complexity, fec, depth))
+    let decoder: Decoder = match mode {
+        "native-plain" | "native-fec" => Native(result.unwrap(opus_playout.new(Mono, VOICE, fec))),
+        "contained-plain"
+            | "contained-fec" => Contained(result.unwrap(standard.decoder(contained, Mono))),
+        _ => Dnn(result.unwrap(voip.decoder(f, Mono, VOICE, complexity, fec, depth))),
+    }
     let mut wire = zeros(BLOCKS * SLOT)
     let mut pcm = zeros(VOICE * 4)
     let mut packet = zeros(SLOT - 1)
@@ -91,6 +112,7 @@ fn prepare(f: Foreign[opus.Opus], source: Bytes, speaker: u64, mode: String) -> 
     Talker(
         wire: take wire,
         decoder: take decoder,
+        fec: fec,
         queue: queue(48000, VOICE, SLOT),
         lookahead: delay,
         payload: payload,
@@ -127,7 +149,7 @@ fn arrivals(speakers: u64) -> List[(u64, u64, u64)] {
     take events
 }
 
-fn deliver(mut t: Talker, k: u64, arrival: u64) {
+fn deliver(mut t: Talker, k: u64, arrival: u64) noalloc {
     let at = k * SLOT
     let n: u64 = int.widen(t.wire[at])
     let data = list.slice(t.wire, at + 1, at + 1 + n)
@@ -142,12 +164,69 @@ fn deliver(mut t: Talker, k: u64, arrival: u64) {
     let _ = result.unwrap(playout.admit(mut t.queue, frame, data))
 }
 
+fn standard_codec(fec: bool) -> playout.Codec[standard.Decoder, standard.Error] noalloc {
+    playout.Codec(
+        max_steps: 1,
+        recovery_samples: if fec {
+            VOICE
+        } else {
+            0
+        },
+        decode: fn(
+            mut d: standard.Decoder,
+            packet: View[Bytes],
+            mut pcm: Bytes,
+        ) -> Result[playout.Decoded, standard.Error] {
+            let n = standard.decode_view_f32(mut d, Some(view packet), mut pcm)?
+            assert(n == VOICE)
+            Ok(Whole)
+        },
+        recover: fn(
+            mut d: standard.Decoder,
+            packet: View[Bytes],
+            back: u64,
+            mut pcm: Bytes,
+        ) -> Result[playout.Recovery, standard.Error] {
+            assert(back == VOICE)
+            let n = standard.decode_fec_f32(mut d, packet, mut pcm)?
+            assert(n == VOICE)
+            Ok(Attempted)
+        },
+        conceal: fn(mut d: standard.Decoder, mut pcm: Bytes) -> Result[(), standard.Error] {
+            let n = standard.decode_view_f32(mut d, None, mut pcm)?
+            assert(n == VOICE)
+            Ok(())
+        },
+        reset: fn(mut d: standard.Decoder) -> Result[(), standard.Error] {
+            standard.decoder_reset(mut d)
+        },
+    )
+}
+
 fn render(mut t: Talker, now: u64, deadline: u64, mut pcm: Bytes) -> playout.Played {
-    let callbacks = voip.codec(t.decoder)
     let budget = playout.Budget(deadline_ns: deadline, recovery_ns: 10000000)
-    option
-        .unwrap(result
-        .unwrap(playout.play_due(mut t.queue, mut t.decoder, callbacks, now, budget, mut pcm)))
+    let played = match t.decoder {
+        Dnn(mut d) => {
+            let codec = voip.codec(d)
+            result.unwrap(playout.play_due(mut t.queue, mut d, codec, now, budget, mut pcm))
+        },
+        Native(mut d) => {
+            let codec = opus_playout.codec(d)
+            result.unwrap(playout.play_due(mut t.queue, mut d, codec, now, budget, mut pcm))
+        },
+        Contained(
+            mut d,
+        ) => result
+            .unwrap(playout.play_due(
+            mut t.queue,
+            mut d,
+            standard_codec(t.fec),
+            now,
+            budget,
+            mut pcm,
+        )),
+    }
+    option.unwrap(played)
 }
 
 fn snr(source: Bytes, mix: Bytes, speakers: u64, lookahead: u64) -> i64 {
@@ -221,6 +300,7 @@ fn voice(
     tasks: Tasks,
     loan: Cores,
     f: Foreign[opus.Opus],
+    contained: Foreign[standard.Opus],
     clk: Clock,
     out: Stdout,
     input: Stdin,
@@ -233,7 +313,10 @@ fn voice(
     let mut payload = 0u64
     let mut redundant = 0u64
     for s in 0u64 .. speakers {
-        let t = prepare(f, source, s, mode)
+        let t = prepare(f, contained, source, s, mode)
+        if paired(mode) {
+            result.unwrap(stdout.write_bytes(out, t.wire))
+        }
         payload += t.payload
         redundant += t.redundant
         list.push(mut talkers, take t)
@@ -253,6 +336,11 @@ fn voice(
     let mut attempted = 0u64
     let mut next = 0u64
     let mut arrival_lag = 0u64
+    let comparing = paired(mode)
+    let mut buffers: List[Bytes] = list.with_capacity(BLOCKS)
+    for k in 0u64 .. BLOCKS {
+        list.push(mut buffers, zeros(VOICE * speakers * 4))
+    }
     boundary(input, out, "start")
     let start = host.mono_ns(clk) + 10 * MS
     let mixer = result
@@ -275,9 +363,18 @@ fn voice(
         }
         host.sleep_until(clk, due)
         let began = host.mono_ns(clk)
-        let mut ready = zeros(VOICE * speakers * 4)
+        let mut ready = option.unwrap(list.pop(mut buffers))
         for s in 0u64 .. speakers {
-            let frame = render(mut talkers[s], host.mono_ns(clk), due + PERIOD - RENDER, mut pcm)
+            let deadline = due + PERIOD - RENDER
+            let frame = if comparing {
+                result.unwrap(
+                    bound bytes 0 {
+                        render(mut talkers[s], host.mono_ns(clk), deadline, mut pcm)
+                    },
+                )
+            } else {
+                render(mut talkers[s], host.mono_ns(clk), deadline, mut pcm)
+            }
             assert(frame.sequence == k)
             match frame.source {
                 Concealed => {
@@ -326,6 +423,9 @@ fn voice(
     let mut row = string.from(
         "blocks=\(BLOCKS) speakers=\(speakers) wire_bytes=\(BLOCKS * SLOT * speakers) payload_bytes=\(payload) lookahead=\(lookahead) delay_ns=\(START + PERIOD)",
     )
+    if comparing {
+        string.push(mut row, " decode_funded_bytes=0")
+    }
     string.push(
         mut row, " delivered=\(next) late=\(late) reordered=\(reordered) max_lag_ns=\(arrival_lag) dred_packets=\(redundant)",
     )
