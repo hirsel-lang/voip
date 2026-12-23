@@ -83,6 +83,5 @@ the four callbacks using the native decoder. Keep live traffic on the
 contained codec. The queue itself has no codec dependency.
 
 ```sh
-hirsel test playout --all --locked \
-  --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
+hirsel test playout --all --locked
 ```

@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["playout", "opus_playout", "bench"],
     root_package: Some(Package(
         name: "hirsel.ai/voip",
-        version: "1.0.2",
+        version: "1.0.3",
         min_hirsel: "0.6.0",
         description: Some(
             "Bounded real-time Opus and SRTP audio pipeline with adaptive jitter playout.",
@@ -93,7 +93,7 @@ pkg_v1.Workspace(
             ("std", Toolchain(package: "std", major: 1, authority: [])),
         ],
         tests: Some(Tests(
-            sources: [("laws.hirsel", "laws")],
+            sources: [("laws.hirsel", "laws"), ("playout_laws.hirsel", "playout_laws")],
             root_limit: Some(134217728),
             grants: [
                 Clock,

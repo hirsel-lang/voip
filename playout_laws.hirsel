@@ -1,0 +1,156 @@
+const FRAME: u64 = 960
+
+const FRAME_NS: u64 = 20000000
+
+const MIN_WAIT: u64 = 40000000
+
+const MAX_WAIT: u64 = 120000000
+
+fn queue(window: u64) -> playout.Playout {
+    result
+        .unwrap(playout
+        .new(playout.Config(
+        format: playout.Format(rate: 48000, channels: 1),
+        frame_samples: FRAME,
+        packet_bytes: 400,
+        window: window,
+        min_wait_ns: MIN_WAIT,
+        max_wait_ns: MAX_WAIT,
+    )))
+}
+
+const FIRST_SEQUENCE: u64 = 65533
+
+const FIRST_TIME: u64 = 0xffffff00
+
+fn sequence(position: u64) -> u64 {
+    FIRST_SEQUENCE + position
+}
+
+fn time(frames: u64) -> u64 {
+    FIRST_TIME + FRAME * frames
+}
+
+fn opus_codec() -> playout.Codec[opus.Decoder, opus.Error] {
+    playout.Codec(
+        max_steps: 1,
+        recovery_samples: 0,
+        decode: fn(
+            mut d: opus.Decoder,
+            packet: View[Bytes],
+            mut pcm: Bytes,
+        ) -> Result[playout.Decoded, opus.Error] {
+            let _ = opus.decode_view_f32(mut d, Some(view packet), mut pcm)?
+            Ok(Whole)
+        },
+        recover: fn(
+            mut d: opus.Decoder,
+            packet: View[Bytes],
+            back: u64,
+            mut pcm: Bytes,
+        ) -> Result[playout.Recovery, opus.Error] {
+            Ok(Unavailable)
+        },
+        conceal: fn(mut d: opus.Decoder, mut pcm: Bytes) -> Result[(), opus.Error] {
+            let _ = opus.decode_view_f32(mut d, None, mut pcm)?
+            Ok(())
+        },
+        reset: fn(mut d: opus.Decoder) -> Result[(), opus.Error] {
+            opus.decoder_reset(mut d)
+        },
+    )
+}
+
+fn hum(at: u64, loud: bool) -> Bytes {
+    let mut pcm: Bytes = list.new()
+    for i in 0u64 .. FRAME {
+        let n: f64 = float.from_int(at * FRAME + i)
+        let angle = 6.283185307179586 * n / 48000.0
+        let v = if loud {
+            0.2 * std.float.sin(150.0 * angle) + 0.1 * std.float.sin(450.0 * angle)
+        } else {
+            0.0
+        }
+        std.codec.put_f32(mut pcm, float.narrow(v))
+    }
+    take pcm
+}
+
+/// Through speech, DTX silence, loss inside each and the first speech afterwards, a live stream
+/// writes the same PCM as a bare libopus decoder that is given every packet and told of every loss.
+@test
+fn dtx_and_loss_match_the_reference_decoder(f: Foreign[opus.Opus]) -> Result[(), opus.Error] {
+    let mut enc = opus.encoder(f, Mono)?
+    opus.set_bitrate(mut enc, 32000)?
+    opus.set_dtx(mut enc, true)?
+    for complexity in [0i32, opus.DECODER_COMPLEXITY_LACE] {
+        let mut live = opus.decoder(f, Mono)?
+        let mut reference = opus.decoder(f, Mono)?
+        opus.set_decoder_complexity(mut live, complexity)?
+        opus.set_decoder_complexity(mut reference, complexity)?
+        let mut p = queue(8)
+        let mut pcm = hum(0, false)
+        let mut expected = hum(0, false)
+        let mut held: List[Option[Bytes]] = list.new()
+        let mut silent: u64 = 0
+        let mut lost: u64 = 0
+        let mut played: u64 = 0
+        for i in 0u64 .. 120 {
+            let mut packet: Bytes = list.new()
+            list.fill(mut packet, 400, 0)
+            let n = opus.encode_f32(mut enc, hum(i, i < 30 || i >= 80), mut packet)?
+            list.truncate(mut packet, n)
+            let now = i * FRAME_NS
+            if i == 20 || i == 50 || i == 90 {
+                list.push(mut held, None)
+            } else {
+                let frame = playout.Frame(
+                    arrival_ns: now,
+                    epoch: 0,
+                    sequence: sequence(i),
+                    time: time(i),
+                    start: false,
+                    silence: n == 1,
+                )
+                assert(result.unwrap(playout.admit(mut p, frame, packet)) == Queued)
+                list.push(mut held, Some(take packet))
+            }
+            while let Some(
+                frame,
+            ) = (
+                match playout.play(mut p, mut live, opus_codec(), now, mut pcm) {
+                    Ok(frame) => frame,
+                    Error(Codec(e)) => return Error(e),
+                    Error(Clock) => fail("the clock is monotonic"),
+                    Error(FrameSize) => fail("one mono frame"),
+                }
+            ) {
+                let source: playout.Source = match held[played] {
+                    Some(packet) => {
+                        let _ = opus.decode_view_f32(
+                            mut reference,
+                            Some(view packet),
+                            mut expected,
+                        )?
+                        if list.len(packet) == 1 {
+                            silent += 1
+                            Silence
+                        } else {
+                            Received
+                        }
+                    },
+                    None => {
+                        let _ = opus.decode_view_f32(mut reference, None, mut expected)?
+                        lost += 1
+                        Concealed
+                    },
+                }
+                assert(frame.source == source && frame.time == time(played))
+                assert(pcm == expected)
+                played += 1
+            }
+        }
+        assert(played == 120 && silent > 20 && lost == 3)
+    }
+    Ok(())
+}

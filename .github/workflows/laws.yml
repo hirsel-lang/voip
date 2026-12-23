@@ -27,14 +27,13 @@ jobs:
         bench
       tests: |-
         . --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
-        playout --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
+        playout
         opus_playout --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus
       required: |-
         hirsel.ai/opus_playout@0/laws/callbacks_match_direct_decode_through_burst_dtx_and_restart
         hirsel.ai/opus_playout@0/laws/wrong_duration_conceals_once_without_leaking_pcm
         hirsel.ai/playout@1/laws/a_cover_must_arrive_and_fit_before_the_deadline
         hirsel.ai/playout@1/laws/drift_changes_sign_without_cutting_the_final_sample
-        hirsel.ai/playout@1/laws/dtx_and_loss_match_the_reference_decoder
         hirsel.ai/playout@1/laws/each_position_advances_the_decoder_once_with_what_has_arrived
         hirsel.ai/playout@1/laws/nothing_from_an_earlier_epoch_is_heard
         hirsel.ai/playout@1/laws/refused_input_and_short_output_leave_the_frame_ready
@@ -48,6 +47,7 @@ jobs:
         hirsel.ai/voip@1/laws/hostile_arrivals_meet_playout_deadlines_in_bounded_memory
         hirsel.ai/voip@1/laws/stereo_tones_cross_rtp_and_srtp_rollover
         hirsel.ai/voip@1/laws/tampering_cannot_poison_replay_or_playout
+        hirsel.ai/voip@1/playout_laws/dtx_and_loss_match_the_reference_decoder
       allow: '{".":"Foreign"}'
       setup: sudo apt-get install -y libpipewire-0.3-0t64
       checks: |-
@@ -55,3 +55,21 @@ jobs:
         hirsel pack playout --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o playout.hpkg
         hirsel pack opus_playout --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o opus_playout.hpkg
         hirsel pack . --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o voip.hpkg
+
+  playout-macos:
+    name: playout laws (aarch64-apple-darwin)
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@cb2721d8d03a49262cef300103c831ff777bc34f
+        with:
+          seed: bootstrap-f6e2ac89
+          sha256: 2668d576e73a810ba6f75a4a87f45ab8c912215c70168a9598cc1b1aca03cc85
+      # The rest of the workspace needs Contained Opus modules, which this target does not run yet.
+      - name: Check playout and run its laws
+        run: |
+          hirsel check playout --locked
+          hirsel test playout --all --locked --rerun -j 2 --test-timeout 300

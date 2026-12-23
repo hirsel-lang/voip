@@ -58,7 +58,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/playout@1", LockRow(
             kind: Member(
-                version: "1.0.0",
+                version: "1.0.1",
                 dir: "playout",
             ),
             edges: ["std@1"],
@@ -88,7 +88,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/voip@1", LockRow(
             kind: Member(
-                version: "1.0.2",
+                version: "1.0.3",
                 dir: ".",
             ),
             edges: ["hirsel.ai/media_bits@1", "hirsel.ai/miniaudio@1", "hirsel.ai/opus_dnn@1", "hirsel.ai/playout@1", "hirsel.ai/rtp@1", "hirsel.ai/srtp@1", "std@1"],
