@@ -476,12 +476,14 @@ fn dtx_and_loss_match_the_reference_decoder(f: Foreign[opus.Opus]) -> Result[(),
             }
             while let Some(
                 frame,
-            ) = match playout.play(mut p, mut live, opus_codec(), now, mut pcm) {
-                Ok(frame) => frame,
-                Error(Codec(e)) => return Error(e),
-                Error(Clock) => fail("the clock is monotonic"),
-                Error(FrameSize) => fail("one mono frame"),
-            } {
+            ) = (
+                match playout.play(mut p, mut live, opus_codec(), now, mut pcm) {
+                    Ok(frame) => frame,
+                    Error(Codec(e)) => return Error(e),
+                    Error(Clock) => fail("the clock is monotonic"),
+                    Error(FrameSize) => fail("one mono frame"),
+                }
+            ) {
                 let source: playout.Source = match held[played] {
                     Some(packet) => {
                         let _ = opus.decode_view_f32(
