@@ -20,10 +20,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/opus_native",
                 major: 1,
-                root: "sha256:e8a90c782d8f16d110686d0faa07658a47e86bcde57c6e2b39a92c88c0a492b0",
+                root: "sha256:9e0e8faed6616e13001998abcab2a683f6f764cc4365e42bdd0306fe3e77cc92",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/opus",
-                    rev: "cd82b876af847c9ebb5d6182d0650bccd61959e7",
+                    rev: "b8369303105953dbb485faed81be90c47defd251",
                     reference: Some("refs/heads/main"),
                     dir: None,
                 ),
@@ -40,10 +40,10 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/opus_dnn",
                 major: 1,
-                root: "sha256:76c17504c1a78dce5101909d1fe0171aa758eb2ad98690b74483e2d7e517901b",
+                root: "sha256:355a85b9faec26a4fd58796d94a1f155242fc4d417806a77f2001eaa4ae31d06",
                 locator: Git(
                     url: "https://github.com/hirsel-lang/opus",
-                    rev: "a48e8ca25699c51bca04d11d704555a6e0fd1097",
+                    rev: "b8369303105953dbb485faed81be90c47defd251",
                     reference: Some("refs/heads/main"),
                     dir: Some("opus_dnn"),
                 ),

@@ -3,17 +3,17 @@ pkg_v1.Lock(
     packages: [
         ("hirsel.ai/bitpack@1", LockRow(
             kind: Published(
-                version: "1.1.0",
-                root: "sha256:b6d1d3d7d874d5b52da18e06d1849a47140833cc071ba9ae295b9b292e9f1eb5",
+                version: "1.1.2",
+                root: "sha256:e6b28211153315640fa2714d25e006781507a5a3558fdad70bd1ad792d6a1ef4",
                 source: Via("hirsel.ai/media_bits@1"),
             ),
             edges: ["std@1"],
         )),
         ("hirsel.ai/media_bits@1", LockRow(
             kind: Published(
-                version: "1.0.5",
-                root: "sha256:9aed8ac41875890d46b7c99fe5aadd288ffff555a2c4ed7b82245f88a30c4a3d",
-                source: Git(url: "https://github.com/hirsel-lang/realtime", rev: "f7368ca3a702049f677b3da6dc2690ac5e0acf27", dir: Some("media_bits")),
+                version: "1.0.8",
+                root: "sha256:8b1d0a543c901a37b51dacdf0e9913f24382e11a296299578522b96a9bd11a75",
+                source: Git(url: "https://github.com/hirsel-lang/realtime", rev: "d2639ab589504b15f6226ba3f94418a8e0022b7c", dir: Some("media_bits")),
             ),
             edges: ["hirsel.ai/bitpack@1", "std@1"],
         )),
@@ -28,30 +28,30 @@ pkg_v1.Lock(
         ("hirsel.ai/opus@0", LockRow(
             kind: Published(
                 version: "0.1.0",
-                root: "sha256:20484a1425db58a04af279c4ff835e79817de731fed452a6b7154baab3147b9b",
-                source: Git(url: "https://github.com/hirsel-lang/opus", rev: "cd82b876af847c9ebb5d6182d0650bccd61959e7", dir: Some("opus")),
+                root: "sha256:af0b1f27feca79a72d9f79467cbaf6721e48ee4f88740d702bff68e1a86c55a9",
+                source: Git(url: "https://github.com/hirsel-lang/opus", rev: "b8369303105953dbb485faed81be90c47defd251", dir: Some("opus")),
             ),
             edges: ["std@1"],
         )),
         ("hirsel.ai/opus_dnn@1", LockRow(
             kind: Published(
-                version: "1.0.4",
-                root: "sha256:76c17504c1a78dce5101909d1fe0171aa758eb2ad98690b74483e2d7e517901b",
-                source: Git(url: "https://github.com/hirsel-lang/opus", rev: "a48e8ca25699c51bca04d11d704555a6e0fd1097", dir: Some("opus_dnn")),
+                version: "1.0.5",
+                root: "sha256:355a85b9faec26a4fd58796d94a1f155242fc4d417806a77f2001eaa4ae31d06",
+                source: Git(url: "https://github.com/hirsel-lang/opus", rev: "b8369303105953dbb485faed81be90c47defd251", dir: Some("opus_dnn")),
             ),
             edges: ["std@1"],
         )),
         ("hirsel.ai/opus_native@1", LockRow(
             kind: Published(
-                version: "1.2.4",
-                root: "sha256:e8a90c782d8f16d110686d0faa07658a47e86bcde57c6e2b39a92c88c0a492b0",
-                source: Git(url: "https://github.com/hirsel-lang/opus", rev: "cd82b876af847c9ebb5d6182d0650bccd61959e7"),
+                version: "1.2.5",
+                root: "sha256:9e0e8faed6616e13001998abcab2a683f6f764cc4365e42bdd0306fe3e77cc92",
+                source: Git(url: "https://github.com/hirsel-lang/opus", rev: "b8369303105953dbb485faed81be90c47defd251"),
             ),
             edges: ["std@1"],
         )),
         ("hirsel.ai/opus_playout@0", LockRow(
             kind: Member(
-                version: "0.1.0",
+                version: "0.1.1",
                 dir: "opus_playout",
             ),
             edges: ["hirsel.ai/opus@0", "hirsel.ai/playout@1", "std@1"],
@@ -72,23 +72,23 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/rtp@1", LockRow(
             kind: Published(
-                version: "1.0.3",
-                root: "sha256:5dc62a4f52ab7cd0f88cd3fc73a75da7338ad796e9a42ef6d0ddf23557aff912",
-                source: Git(url: "https://github.com/hirsel-lang/realtime", rev: "f7368ca3a702049f677b3da6dc2690ac5e0acf27", dir: Some("rtp")),
+                version: "1.0.4",
+                root: "sha256:4f150ae1e5fda61d97b9f15409aec89ae3c9199f24e341b735505cfe2cea3be4",
+                source: Git(url: "https://github.com/hirsel-lang/realtime", rev: "d2639ab589504b15f6226ba3f94418a8e0022b7c", dir: Some("rtp")),
             ),
             edges: ["std@1"],
         )),
         ("hirsel.ai/srtp@1", LockRow(
             kind: Published(
-                version: "1.0.3",
-                root: "sha256:e738704be60d8547691374e00da99bc8537c6e02dcab7741abc95704efe611c7",
-                source: Git(url: "https://github.com/hirsel-lang/realtime", rev: "f7368ca3a702049f677b3da6dc2690ac5e0acf27", dir: Some("srtp")),
+                version: "1.0.4",
+                root: "sha256:b88f29aa8014237e3dae419fd3766728681680d9ba2a45cf6be20ce6c7adc43b",
+                source: Git(url: "https://github.com/hirsel-lang/realtime", rev: "d2639ab589504b15f6226ba3f94418a8e0022b7c", dir: Some("srtp")),
             ),
             edges: ["hirsel.ai/rtp@1", "replay@1", "std@1"],
         )),
         ("hirsel.ai/voip@1", LockRow(
             kind: Member(
-                version: "1.0.3",
+                version: "1.0.4",
                 dir: ".",
             ),
             edges: ["hirsel.ai/media_bits@1", "hirsel.ai/miniaudio@1", "hirsel.ai/opus_dnn@1", "hirsel.ai/playout@1", "hirsel.ai/rtp@1", "hirsel.ai/srtp@1", "std@1"],
