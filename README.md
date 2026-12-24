@@ -52,7 +52,4 @@ hirsel test . --all --locked --grant Clock \
   --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio
 ```
 
-On Apple Silicon only the `playout` laws run, and CI runs them there. `voip`, and
-the laws of `opus_playout`, are Linux only for now: they use Opus packages that
-ship Contained WebAssembly modules, which Hirsel does not support on
-`aarch64-apple-darwin` yet.
+CI runs the laws of all three packages on x86-64 Linux and on Apple Silicon.

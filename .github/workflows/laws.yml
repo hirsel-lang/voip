@@ -18,8 +18,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-f6e2ac89
-      seed-sha256: 2f310795e2eb3fce91500b24ed748910ea4832680ce69d81d5a9fe9891bf8eb1
+      seed: bootstrap-4fc037ac
+      seed-sha256: f322eee87edaff6a3b755334ac0e4b366bb0663721168bd46ad524aa42fd65ee
       paths: |-
         .
         playout
@@ -56,20 +56,25 @@ jobs:
         hirsel pack opus_playout --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o opus_playout.hpkg
         hirsel pack . --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o voip.hpkg
 
-  playout-macos:
-    name: playout laws (aarch64-apple-darwin)
+  macos:
+    name: laws (aarch64-apple-darwin)
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-f6e2ac89
-          sha256: 2668d576e73a810ba6f75a4a87f45ab8c912215c70168a9598cc1b1aca03cc85
-      # The rest of the workspace needs Contained Opus modules, which this target does not run yet.
-      - name: Check playout and run its laws
+          seed: bootstrap-4fc037ac
+          sha256: 4a7772698e7f6f5bcccda4c7e57c1008f5d72111516b4a608670ca28d0892c2e
+      - name: Run the voip laws
+        run: |
+          hirsel test . --all --locked --rerun -j 2 --test-timeout 300 --grant Clock \
+            --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus
+      - name: Run the playout laws
         run: |
           hirsel check playout --locked
           hirsel test playout --all --locked --rerun -j 2 --test-timeout 300
+      - name: Run the Opus playout laws
+        run: hirsel test opus_playout --all --locked --rerun -j 2 --test-timeout 300 --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus
