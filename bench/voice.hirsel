@@ -343,14 +343,13 @@ fn voice(
     }
     boundary(input, out, "start")
     let start = host.mono_ns(clk) + 10 * MS
-    let mixer = result
-        .unwrap(task.spawn_unit_on(
+    let mixer = task.spawn_unit_on(
         tasks,
         loan,
         bytes 8388608,
         (clk, start, speakers, take reader, take odd),
         mix_stream,
-    ))
+    )
     for k in 0u64 .. BLOCKS {
         let due = start + START + k * PERIOD
         while next < list.len(events) && start + events[next].0 <= due {
