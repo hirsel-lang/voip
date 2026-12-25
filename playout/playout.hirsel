@@ -275,8 +275,11 @@ fn measure(mut p: Playout, frame: Frame, now_ns: u64) noalloc {
     if let Some(latest) = p.latest {
         if !frame.start {
             let samples = frame.time - latest.time
-            let sent = int.saturating_mul(samples, ns_per_second(p.stats.drift_ppm))
-                / p.config.format.rate
+            let sent = samples_to_ns(
+                samples,
+                p.config.format.rate,
+                ns_per_second(p.stats.drift_ppm),
+            )
             let arrived = now_ns - latest.at_ns
             let variation = order.max(sent, arrived) - order.min(sent, arrived)
             p.jitter_ns = if variation >= p.jitter_ns {

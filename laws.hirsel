@@ -646,3 +646,863 @@ fn headless_capture_and_duplex_playout(
     miniaudio.stop_device(mut duplex)?
     Ok(())
 }
+
+const U64_MAX: u64 = 0xffffffffffffffff
+
+const MAX_US: u64 = U64_MAX / 1000
+
+fn fill_nan_sentinel(mut pcm: Bytes, sample_count: u64) noalloc {
+    for i in 0u64 .. sample_count {
+        list.set_word_le(mut pcm, i * 4, 0x7fc00000u32)
+    }
+}
+
+fn assert_all_finite(pcm: Bytes, sample_count: u64) noalloc {
+    assert(list.len(pcm) == sample_count * 4)
+    for i in 0u64 .. sample_count {
+        let v = float.widen(float.from_bits32(list.word_le(pcm, i * 4)))
+        assert(!float.is_nan(v) && !float.is_infinite(v))
+    }
+}
+
+fn signal_n(at: u64, frame_samples: u64, channels: opus.Channels, left: f64, right: f64) -> Bytes {
+    let mut pcm: Bytes = list.new()
+    for i in 0u64 .. frame_samples {
+        let n: f64 = float.from_int(at * frame_samples + i)
+        let a = TAU * n / 48000.0
+        std.codec.put_f32(mut pcm, float.narrow(0.4 * tone(a, left)))
+        match channels {
+            Stereo => std.codec.put_f32(mut pcm, float.narrow(0.4 * tone(a, right))),
+            Mono => {},
+        }
+    }
+    take pcm
+}
+
+fn seal_custom_rtp(
+    mut crypto: srtp.Session,
+    s: voip.Stream,
+    seq: u16,
+    ts: u32,
+    marker: bool,
+    payload: Bytes,
+) -> Bytes {
+    let extensions = rtp.ext.writer()
+    let fields = rtp.header.Fields(
+        marker: marker,
+        pt: s.payload_type,
+        seq: seq,
+        ts: ts,
+        ssrc: s.ssrc,
+    )
+    let mut wire: Bytes = list.with_capacity(12 + list.len(payload) + 16)
+    result.unwrap(rtp.header.write(mut wire, fields, view extensions))
+    list.append(mut wire, payload)
+    let _ = result.unwrap(srtp.protect_rtp(mut crypto, mut wire))
+    take wire
+}
+
+/// Fuzz config, framing, SRTP/RTP wire boundaries, clock saturation edges, authenticated-but-hostile
+/// payloads, and capture lifecycle / resource cleanup.
+@test
+fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
+    f: Foreign[opus.Opus],
+    audio: Foreign[miniaudio.Audio],
+    clock: Clock,
+) -> Result[(), voip.Error] waits {
+    let base = stream(Mono)
+    let good_enc = voip.Encode(bitrate: 32000, packet_loss_percent: 10, fec: true, dred_frames: 0)
+    let good_play = voip.Playout(
+        window: 8,
+        min_wait_us: 10000,
+        max_wait_us: 40000,
+        fec: true,
+        dred_frames: 0,
+        complexity: 0,
+    )
+
+    // 1. Stream config validation boundaries (sender + receiver).
+    let bad_streams: List[
+        voip.Stream,
+    ] = [
+        voip.Stream(
+            ssrc: base.ssrc,
+            payload_type: base.payload_type,
+            first_sequence: base.first_sequence,
+            first_roc: base.first_roc,
+            first_timestamp: base.first_timestamp,
+            channels: Mono,
+            frame_samples: 0,
+            packet_bytes: base.packet_bytes,
+        ),
+        voip.Stream(
+            ssrc: base.ssrc,
+            payload_type: base.payload_type,
+            first_sequence: base.first_sequence,
+            first_roc: base.first_roc,
+            first_timestamp: base.first_timestamp,
+            channels: Mono,
+            frame_samples: 360,
+            packet_bytes: base.packet_bytes,
+        ),
+        voip.Stream(
+            ssrc: base.ssrc,
+            payload_type: base.payload_type,
+            first_sequence: base.first_sequence,
+            first_roc: base.first_roc,
+            first_timestamp: base.first_timestamp,
+            channels: Mono,
+            frame_samples: 5760,
+            packet_bytes: base.packet_bytes,
+        ),
+        voip.Stream(
+            ssrc: base.ssrc,
+            payload_type: 128,
+            first_sequence: base.first_sequence,
+            first_roc: base.first_roc,
+            first_timestamp: base.first_timestamp,
+            channels: Mono,
+            frame_samples: SAMPLES,
+            packet_bytes: base.packet_bytes,
+        ),
+        voip.Stream(
+            ssrc: base.ssrc,
+            payload_type: 255,
+            first_sequence: base.first_sequence,
+            first_roc: base.first_roc,
+            first_timestamp: base.first_timestamp,
+            channels: Mono,
+            frame_samples: SAMPLES,
+            packet_bytes: base.packet_bytes,
+        ),
+        voip.Stream(
+            ssrc: base.ssrc,
+            payload_type: base.payload_type,
+            first_sequence: base.first_sequence,
+            first_roc: base.first_roc,
+            first_timestamp: base.first_timestamp,
+            channels: Mono,
+            frame_samples: SAMPLES,
+            packet_bytes: 0,
+        ),
+        voip.Stream(
+            ssrc: base.ssrc,
+            payload_type: base.payload_type,
+            first_sequence: base.first_sequence,
+            first_roc: base.first_roc,
+            first_timestamp: base.first_timestamp,
+            channels: Mono,
+            frame_samples: SAMPLES,
+            packet_bytes: 28,
+        ),
+        voip.Stream(
+            ssrc: base.ssrc,
+            payload_type: base.payload_type,
+            first_sequence: base.first_sequence,
+            first_roc: base.first_roc,
+            first_timestamp: base.first_timestamp,
+            channels: Mono,
+            frame_samples: SAMPLES,
+            packet_bytes: 65536,
+        ),
+    ]
+    for bs in bad_streams {
+        assert(
+            match voip.sender(f, bs, good_enc, session(true)) {
+                Error(Config) => true,
+                _ => false,
+            },
+        )
+        assert(
+            match voip.receiver(f, bs, good_play, session(false)) {
+                Error(Config) => true,
+                _ => false,
+            },
+        )
+    }
+
+    // 2. Playout config boundaries, including u64 microsecond -> nanosecond saturation edges.
+    let bad_playouts: List[
+        voip.Playout,
+    ] = [
+        voip.Playout(
+            window: 0,
+            min_wait_us: 10000,
+            max_wait_us: 40000,
+            fec: true,
+            dred_frames: 0,
+            complexity: 0,
+        ),
+        voip.Playout(
+            window: srtp.REPLAY_WIDTH + 1,
+            min_wait_us: 10000,
+            max_wait_us: 40000,
+            fec: true,
+            dred_frames: 0,
+            complexity: 0,
+        ),
+        voip.Playout(
+            window: 8,
+            min_wait_us: 50000,
+            max_wait_us: 40000,
+            fec: true,
+            dred_frames: 0,
+            complexity: 0,
+        ),
+        voip.Playout(
+            window: 8,
+            min_wait_us: U64_MAX,
+            max_wait_us: U64_MAX - 1,
+            fec: true,
+            dred_frames: 0,
+            complexity: 0,
+        ),
+        voip.Playout(
+            window: 8,
+            min_wait_us: 0,
+            max_wait_us: MAX_US + 1,
+            fec: true,
+            dred_frames: 0,
+            complexity: 0,
+        ),
+        voip.Playout(
+            window: 8,
+            min_wait_us: 10000,
+            max_wait_us: 40000,
+            fec: true,
+            dred_frames: -1,
+            complexity: 0,
+        ),
+        voip.Playout(
+            window: 8,
+            min_wait_us: 10000,
+            max_wait_us: 40000,
+            fec: true,
+            dred_frames: opus.DRED_MAX_DURATION_FRAMES + 1,
+            complexity: 0,
+        ),
+    ]
+    for bp in bad_playouts {
+        assert(
+            match voip.receiver(f, base, bp, session(false)) {
+                Error(Config) => true,
+                _ => false,
+            },
+        )
+    }
+    assert(
+        match voip.receiver(
+            f,
+            base,
+            voip.Playout(
+                window: 8,
+                min_wait_us: 10000,
+                max_wait_us: 40000,
+                fec: true,
+                dred_frames: 0,
+                complexity: -1,
+            ),
+            session(false),
+        ) {
+            Error(Opus(_)) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.receiver(
+            f,
+            base,
+            voip.Playout(
+                window: 8,
+                min_wait_us: 10000,
+                max_wait_us: 40000,
+                fec: true,
+                dred_frames: 0,
+                complexity: 11,
+            ),
+            session(false),
+        ) {
+            Error(Opus(_)) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.sender(
+            f,
+            base,
+            voip.Encode(bitrate: 0, packet_loss_percent: 10, fec: true, dred_frames: 0),
+            session(true),
+        ) {
+            Error(Opus(BadArg)) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.sender(
+            f,
+            base,
+            voip.Encode(bitrate: -2, packet_loss_percent: 10, fec: true, dred_frames: 0),
+            session(true),
+        ) {
+            Error(Opus(BadArg)) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.sender(
+            f,
+            base,
+            voip.Encode(bitrate: 32000, packet_loss_percent: -1, fec: true, dred_frames: 0),
+            session(true),
+        ) {
+            Error(Opus(BadArg)) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.sender(
+            f,
+            base,
+            voip.Encode(bitrate: 32000, packet_loss_percent: 101, fec: true, dred_frames: 0),
+            session(true),
+        ) {
+            Error(Opus(BadArg)) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.sender(
+            f,
+            base,
+            voip.Encode(bitrate: 32000, packet_loss_percent: 10, fec: true, dred_frames: -1),
+            session(true),
+        ) {
+            Error(Opus(BadArg)) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.sender(
+            f,
+            base,
+            voip.Encode(
+                bitrate: 32000,
+                packet_loss_percent: 10,
+                fec: true,
+                dred_frames: opus.DRED_MAX_DURATION_FRAMES + 1,
+            ),
+            session(true),
+        ) {
+            Error(Opus(BadArg)) => true,
+            _ => false,
+        },
+    )
+
+    // 3. Sender boundaries: bad PCM frame size, tiny packet_bytes, and 48-bit SRTP exhaustion.
+    let tiny_s = voip.Stream(
+        ssrc: base.ssrc,
+        payload_type: base.payload_type,
+        first_sequence: base.first_sequence,
+        first_roc: base.first_roc,
+        first_timestamp: base.first_timestamp,
+        channels: Mono,
+        frame_samples: SAMPLES,
+        packet_bytes: 29,
+    )
+    let mut tx_tiny = result.unwrap(voip.sender(f, tiny_s, good_enc, session(true)))
+    let mut short_pcm: Bytes = list.new()
+    list.fill(mut short_pcm, voip.pcm_bytes(base) - 4, 0)
+    assert(
+        match voip.send(mut tx_tiny, short_pcm, true) {
+            Error(FrameSize) => true,
+            _ => false,
+        },
+    )
+    let tiny_pkt = voip.send(mut tx_tiny, signal(0, 440.0, 0.0, false), true)?
+    assert(list.len(tiny_pkt) <= tiny_s.packet_bytes)
+    let two_byte_s = voip.Stream(
+        ssrc: base.ssrc,
+        payload_type: base.payload_type,
+        first_sequence: base.first_sequence,
+        first_roc: base.first_roc,
+        first_timestamp: base.first_timestamp,
+        channels: Stereo,
+        frame_samples: 2880,
+        packet_bytes: 30,
+    )
+    let mut tx_two = result.unwrap(voip.sender(f, two_byte_s, good_enc, session(true)))
+    let two_res = voip.send(mut tx_two, signal_n(0, 2880, Stereo, 440.0, 660.0), true)
+    assert(
+        match two_res {
+            Ok(pkt) => list.len(pkt) <= two_byte_s.packet_bytes,
+            Error(Opus(BufferTooSmall)) => true,
+            _ => false,
+        },
+    )
+    let exhaust_s = voip.Stream(
+        ssrc: base.ssrc,
+        payload_type: base.payload_type,
+        first_sequence: 65535,
+        first_roc: 0xffffffff,
+        first_timestamp: base.first_timestamp,
+        channels: Mono,
+        frame_samples: SAMPLES,
+        packet_bytes: base.packet_bytes,
+    )
+    let mut tx_end = result.unwrap(voip.sender(f, exhaust_s, good_enc, session(true)))
+    let last_ok = voip.send(mut tx_end, signal(0, 440.0, 0.0, false), true)?
+    assert(list.len(last_ok) > 28)
+    assert(
+        match voip.send(mut tx_end, signal(1, 440.0, 0.0, false), false) {
+            Error(Srtp(Exhausted)) => true,
+            _ => false,
+        },
+    )
+
+    // 4. Unauthenticated hostile wire fuzzing (truncated, bad RTP version/CSRC/ext/pad,
+    //    wrong SSRC/PT, oversize, random bytes, tampered tags) + clock overflow/regression.
+    let mut tx = encode(f, base, true, 10)
+    let mut rx = decode(f, base, true, 10, 8, 0, 20000)
+    let mut pcm = pcm_buffer(base)
+    let p0 = voip.send(mut tx, signal(0, 440.0, 0.0, false), true)?
+    let p1 = voip.send(mut tx, signal(1, 440.0, 0.0, false), false)?
+    let mut plan = std.sim.world.plan(4242)
+    // Fixed malformed wire edges.
+    let fixed_bad: List[
+        Bytes,
+    ] = [
+        b"",
+        b"\x80",
+        b"\x80\x71\xff\xfb\xff\xff\xf8\xb1\xef\x01\x23",
+        b"\x00\x71\xff\xfb\xff\xff\xf8\xb1\xef\x01\x23\x45\x48\x00\x00\x00",
+        b"\x8f\x71\xff\xfb\xff\xff\xf8\xb1\xef\x01\x23\x45\x48\x00\x00\x00",
+        b"\x90\x71\xff\xfb\xff\xff\xf8\xb1\xef\x01\x23\x45\x00\x00\x00\x01",
+        b"\xa0\x71\xff\xfb\xff\xff\xf8\xb1\xef\x01\x23\x45\x00\x00\x00\x00",
+        b"\x80\x70\xff\xfb\xff\xff\xf8\xb1\xef\x01\x23\x45\x48\x00\x00\x00",
+        b"\x80\x71\xff\xfb\xff\xff\xf8\xb1\x00\x00\x00\x00\x48\x00\x00\x00",
+    ]
+    for fb in fixed_bad {
+        assert(result.is_err(voip.receive(mut rx, copy_packet(fb), 1000)))
+    }
+    // 120 PRNG hostile wire datagrams (both random lengths and valid-header random payloads).
+    for step in 0u64 .. 120 {
+        let mut wire: Bytes = list.new()
+        if step % 3 == 0 {
+            let n = std.sim.world.pick(mut plan, 128)
+            for _ in 0u64 .. n {
+                list.push(mut wire, int.truncate(std.sim.world.pick(mut plan, 256)))
+            }
+        } else {
+            wire = copy_packet(p0)
+            let idx = std.sim.world.pick(mut plan, list.len(wire))
+            wire[idx] = wire[idx] ^ int.truncate(1u64 << std.sim.world.pick(mut plan, 8))
+        }
+        assert(result.is_err(voip.receive(mut rx, take wire, 1000)))
+    }
+    // Clock overflow and regression boundaries on receive & play.
+    assert(
+        match voip.receive(mut rx, copy_packet(p0), MAX_US + 1) {
+            Error(Clock) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.receive(mut rx, copy_packet(p0), U64_MAX) {
+            Error(Clock) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.play(mut rx, MAX_US + 1, mut pcm) {
+            Error(Clock) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.play(mut rx, U64_MAX, mut pcm) {
+            Error(Clock) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.play(mut rx, 1000, mut short_pcm) {
+            Error(FrameSize) => true,
+            _ => false,
+        },
+    )
+    // Receiver MUST remain completely unpoisoned and decode p0 and p1 cleanly!
+    voip.receive(mut rx, copy_packet(p0), 1000)?
+    assert(
+        match voip.receive(mut rx, copy_packet(p1), 999) {
+            Error(Clock) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match voip.play(mut rx, 999, mut pcm) {
+            Error(Clock) => true,
+            _ => false,
+        },
+    )
+    fill_nan_sentinel(mut pcm, SAMPLES)
+    let f0 = next(mut rx, 1000, mut pcm, 0)
+    assert(f0.source == Received)
+    assert_all_finite(pcm, SAMPLES)
+    voip.receive(mut rx, take p1, 21000)?
+    fill_nan_sentinel(mut pcm, SAMPLES)
+    let f1 = next(mut rx, 21000, mut pcm, 1)
+    assert(f1.source == Received)
+    assert_all_finite(pcm, SAMPLES)
+
+    // 5. Authenticated-but-hostile payloads (real SRTP key, hostile timestamps/Opus framing/corrupt
+    //    bytes, including corrupt FEC/DRED cover packets after a lost frame!).
+    let mut auth_tx = session(true)
+    result.unwrap(srtp.send_from(mut auth_tx, base.ssrc, base.first_roc, base.first_sequence, 0))
+    let mut auth_rx = decode(f, base, true, 10, 8, 0, 0)
+    // Seq 0: valid silence packet to settle stream.
+    let w0 = seal_custom_rtp(mut auth_tx, base, 65531, timestamp(0), true, b"\x48")
+    voip.receive(mut auth_rx, take w0, 0)?
+    fill_nan_sentinel(mut pcm, SAMPLES)
+    assert(next(mut auth_rx, 0, mut pcm, 0).source == Silence)
+    assert_all_finite(pcm, SAMPLES)
+    // Seq 1: wrong timestamp -> WrongTimestamp.
+    let w_bad_ts = seal_custom_rtp(mut auth_tx, base, 65532, timestamp(1) + 1, false, b"\x48")
+    assert(
+        match voip.receive(mut auth_rx, take w_bad_ts, 20000) {
+            Error(WrongTimestamp) => true,
+            _ => false,
+        },
+    )
+    // Seq 2: empty Opus payload -> Framing(Truncated).
+    let w_empty = seal_custom_rtp(mut auth_tx, base, 65533, timestamp(2), false, b"")
+    assert(
+        match voip.receive(mut auth_rx, take w_empty, 40000) {
+            Error(Framing(Truncated)) => true,
+            _ => false,
+        },
+    )
+    // Seq 3: invalid code-3 framing (0 frames) -> Framing(InvalidFraming).
+    let w_bad_frame = seal_custom_rtp(mut auth_tx, base, 65534, timestamp(3), false, b"\x4b\x00")
+    assert(
+        match voip.receive(mut auth_rx, take w_bad_frame, 60000) {
+            Error(Framing(InvalidFraming)) => true,
+            _ => false,
+        },
+    )
+    // Seq 4: wrong Opus duration (10ms in 20ms stream) -> FrameSize.
+    let w_10ms = seal_custom_rtp(mut auth_tx, base, 65535, timestamp(4), false, b"\x40")
+    assert(
+        match voip.receive(mut auth_rx, take w_10ms, 80000) {
+            Error(FrameSize) => true,
+            _ => false,
+        },
+    )
+    // Seq 5 (skip) -> Seq 6: valid-framing 20ms Opus TOC with corrupt 0xFF payload bytes,
+    // acting as BOTH FEC/DRED cover for missing seq 5 AND direct packet for seq 6!
+    // Must NEVER error in voip.play and must overwrite every NaN sentinel with finite PCM!
+    let w_corrupt_cover = seal_custom_rtp(
+        mut auth_tx,
+        base,
+        1,
+        timestamp(6),
+        false,
+        b"\x48\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff",
+    )
+    voip.receive(mut auth_rx, take w_corrupt_cover, 120000)?
+    for k in 1u64 .. 7 {
+        fill_nan_sentinel(mut pcm, SAMPLES)
+        let pl = next(mut auth_rx, 120000, mut pcm, k)
+        let _ = pl.source
+        assert_all_finite(pcm, SAMPLES)
+    }
+    // Seq 8 (skip seq 7): 2x10ms=20ms valid-framing packet with corrupt bytes as FEC cover.
+    let w_2x10 = seal_custom_rtp(
+        mut auth_tx,
+        base,
+        3,
+        timestamp(8),
+        false,
+        b"\x41\xff\xff\xff\xff\xff\xff\xff\xff",
+    )
+    voip.receive(mut auth_rx, take w_2x10, 160000)?
+    for k in 7u64 .. 9 {
+        fill_nan_sentinel(mut pcm, SAMPLES)
+        let _ = next(mut auth_rx, 160000, mut pcm, k)
+        assert_all_finite(pcm, SAMPLES)
+    }
+
+    // 6. Capture config boundaries, wrong pull buffer size, and clean multi-cycle open/pull/drop.
+    let bad_cap_s = voip.Stream(
+        ssrc: base.ssrc,
+        payload_type: base.payload_type,
+        first_sequence: base.first_sequence,
+        first_roc: base.first_roc,
+        first_timestamp: base.first_timestamp,
+        channels: Mono,
+        frame_samples: 360,
+        packet_bytes: base.packet_bytes,
+    )
+    assert(
+        match capture.open(audio, bad_cap_s, 960, true) {
+            Error(Config) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match capture.open(audio, base, 480, true) {
+            Error(Config) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match capture.open(audio, base, 0x100000000, true) {
+            Error(Config) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match capture.open(audio, base, 0x80000000, true) {
+            Error(Device(BadArg)) => true,
+            _ => false,
+        },
+    )
+    let cap_configs: List[
+        (opus.Channels, u64),
+    ] = [(Mono, 120), (Stereo, 240), (Mono, 480), (Stereo, 960), (Mono, 1920), (Stereo, 2880)]
+    for ci in 0u64 .. list.len(cap_configs) {
+        let (ch, fs) = cap_configs[ci]
+        let cs = voip.Stream(
+            ssrc: base.ssrc,
+            payload_type: base.payload_type,
+            first_sequence: base.first_sequence,
+            first_roc: base.first_roc,
+            first_timestamp: base.first_timestamp,
+            channels: ch,
+            frame_samples: fs,
+            packet_bytes: base.packet_bytes,
+        )
+        let mut cap = result.unwrap(capture.open(audio, cs, fs * 2, true))
+        let mut wrong_out: Bytes = list.new()
+        list.fill(mut wrong_out, voip.pcm_bytes(cs) - 4, 0)
+        assert(
+            match capture.pull(mut cap, mut wrong_out) {
+                Error(Config) => true,
+                _ => false,
+            },
+        )
+        let mut out = pcm_buffer(cs)
+        let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 2000)
+        while !result.unwrap(capture.pull(mut cap, mut out)) {
+            assert(host.mono_ns(clock) < deadline)
+            std.clock.sleep_ns(clock, 1000000)
+        }
+        assert(out == pcm_buffer(cs))
+        drop(take cap)
+    }
+    Ok(())
+}
+
+fn run_e2e_impaired_seed(
+    f: Foreign[opus.Opus],
+    seed: u64,
+    channels: opus.Channels,
+    frame_samples: u64,
+    fec: bool,
+    dred: i32,
+    window: u64,
+) -> u64 {
+    let ch_count: u64 = match channels {
+        Mono => 1,
+        Stereo => 2,
+    }
+    let s = voip.Stream(
+        ssrc: 0x13579bdf,
+        payload_type: 111,
+        first_sequence: 65530,
+        first_roc: 0x12345678,
+        first_timestamp: 0xfffff000,
+        channels: channels,
+        frame_samples: frame_samples,
+        packet_bytes: 1200,
+    )
+    let mut tx = encode(f, s, fec, dred)
+    let min_w: u64 = 10000
+    let max_w: u64 = 50000
+    let mut rx = decode(f, s, fec, dred, window, min_w, max_w)
+    let count: u64 = 180
+    let mut packets: List[Bytes] = list.new()
+    for i in 0u64 .. count {
+        let sig = signal_n(i, frame_samples, channels, 440.0, 660.0)
+        list.push(mut packets, result.unwrap(voip.send(mut tx, sig, i == 0)))
+    }
+    let frame_us = frame_samples * 1000000 / 48000
+    let mut plan = std.sim.world.plan(seed)
+    // Build arrival schedule with burst losses, reordering, duplicates, and tampered wire packets.
+    // Tuple: (arrival_us, packet_idx, kind) where kind: 0 = normal, 1 = duplicate, 2 = bit-flipped.
+    let mut events: List[(u64, u64, u64)] = list.new()
+    let mut burst: u64 = 0
+    for i in 0u64 .. count {
+        if burst == 0 && i > 0 && i < count - 1 && std.sim.world.pick(mut plan, 11) == 0 {
+            burst = 1 + std.sim.world.pick(mut plan, 4)
+        }
+        let sent_us = i * frame_us
+        if burst > 0 && i != count - 1 {
+            burst -= 1
+            continue
+        }
+        let at = if i == 0 {
+            0u64
+        } else if std.sim.world.pick(mut plan, 25) == 0 {
+            sent_us + 120000
+        } else {
+            sent_us + std.sim.world.pick(mut plan, 35000)
+        }
+        list.push(mut events, (at, i, 0))
+        if std.sim.world.pick(mut plan, 10) == 0 {
+            list.push(mut events, (at + std.sim.world.pick(mut plan, 40000), i, 1))
+        }
+        if std.sim.world.pick(mut plan, 12) == 0 {
+            list.push(mut events, (at + std.sim.world.pick(mut plan, 20000), i, 2))
+        }
+    }
+    list.sort_ordered(mut events)
+
+    let mut pcm = pcm_buffer(s)
+    let mut played: u64 = 0
+    let mut replayed_rejects: u64 = 0
+    let mut tampered_rejects: u64 = 0
+    let mut digest: u64 = seed ^ 0x243f6a8885a308d3
+    let finish = events[list.len(events) - 1].0 + max_w + 150000
+    let mut ev: u64 = 0
+    let mut now: u64 = 0
+    result.unwrap(
+        bound bytes 65536 {
+            while now <= finish {
+                while ev < list.len(events) && events[ev].0 <= now {
+                    let (at, idx, kind) = events[ev]
+                    let recv_time = order.max(now, at)
+                    if kind == 2 {
+                        let mut bad = copy_packet(packets[idx])
+                        let flip_at = (seed + idx + ev) % list.len(bad)
+                        bad[flip_at] = bad[flip_at] ^ 0x04
+                        let r = voip.receive(mut rx, take bad, recv_time)
+                        assert(result.is_err(r))
+                        tampered_rejects += 1
+                    } else {
+                        // Retry cleanly if Drain or Window refuses before accepting.
+                        let mut done = false
+                        while !done {
+                            let r = voip.receive(mut rx, copy_packet(packets[idx]), recv_time)
+                            match r {
+                                Ok(()) => {
+                                    done = true
+                                },
+                                Error(Drain) | Error(Window) => {
+                                    fill_nan_sentinel(mut pcm, frame_samples * ch_count)
+                                    let Some(
+                                        fr,
+                                    ) = result.unwrap(voip.play(mut rx, recv_time, mut pcm)) else {
+                                        // Advance clock to release pending holes if Window blocked.
+                                        now = recv_time + max_w
+                                        let mut progressed = false
+                                        loop {
+                                            fill_nan_sentinel(mut pcm, frame_samples * ch_count)
+                                            match result.unwrap(voip.play(mut rx, now, mut pcm)) {
+                                                Some(fr2) => {
+                                                    assert(
+                                                        fr2.timestamp
+                                                            == int.truncate(
+                                                                (int.widen(s.first_timestamp) : u64)
+                                                                    + played * frame_samples,
+                                                            ),
+                                                    )
+                                                    assert_all_finite(pcm, frame_samples * ch_count)
+                                                    let w = voip.wait_us(rx)
+                                                    assert(w >= min_w && w <= max_w)
+                                                    digest = digest
+                                                        ^ int.widen((list.word_le(pcm, 0) : u32))
+                                                    digest = (digest ^ (digest << 13))
+                                                        ^ (digest >> 7)
+                                                    played += 1
+                                                    progressed = true
+                                                },
+                                                None => break,
+                                            }
+                                        }
+                                        if !progressed {
+                                            done = true
+                                        }
+                                        continue
+                                    }
+                                    assert(
+                                        fr.timestamp
+                                            == int.truncate(
+                                                (int.widen(s.first_timestamp) : u64)
+                                                    + played * frame_samples,
+                                            ),
+                                    )
+                                    assert_all_finite(pcm, frame_samples * ch_count)
+                                    let w = voip.wait_us(rx)
+                                    assert(w >= min_w && w <= max_w)
+                                    digest = digest ^ int.widen((list.word_le(pcm, 0) : u32))
+                                    digest = (digest ^ (digest << 13)) ^ (digest >> 7)
+                                    played += 1
+                                },
+                                Error(Srtp(Discarded(Replayed))) => {
+                                    replayed_rejects += 1
+                                    done = true
+                                },
+                                Error(Srtp(Discarded(TooOld))) => {
+                                    done = true
+                                },
+                                Error(Clock) => {
+                                    done = true
+                                },
+                                Error(_) => fail("unexpected receive refusal in e2e fuzz"),
+                            }
+                        }
+                    }
+                    ev += 1
+                }
+                loop {
+                    fill_nan_sentinel(mut pcm, frame_samples * ch_count)
+                    match result.unwrap(voip.play(mut rx, now, mut pcm)) {
+                        Some(fr) => {
+                            assert(
+                                fr.timestamp
+                                    == int.truncate(
+                                        (int.widen(s.first_timestamp) : u64)
+                                            + played * frame_samples,
+                                    ),
+                            )
+                            assert_all_finite(pcm, frame_samples * ch_count)
+                            let w = voip.wait_us(rx)
+                            assert(w >= min_w && w <= max_w)
+                            digest = digest ^ int.widen((list.word_le(pcm, 0) : u32))
+                            digest = (digest ^ (digest << 13)) ^ (digest >> 7)
+                            played += 1
+                        },
+                        None => break,
+                    }
+                }
+                now += 5000
+            }
+        },
+    )
+    assert(played == count && replayed_rejects > 0 && tampered_rejects > 0)
+    drop(take tx)
+    drop(take rx)
+    digest
+}
+
+/// Randomized end-to-end impaired-link runs across Mono/Stereo, frame durations, FEC/DRED,
+/// u16/u32/ROC rollovers, wire tampering, replays, backpressure retries, and deterministic replay.
+@test
+fn end_to_end_impaired_link_fuzz_across_configs_and_rollovers(f: Foreign[opus.Opus]) {
+    let d1 = run_e2e_impaired_seed(f, 301, Mono, 480, true, 0, 8)
+    let d1_replay = run_e2e_impaired_seed(f, 301, Mono, 480, true, 0, 8)
+    assert(d1 == d1_replay)
+    let _ = run_e2e_impaired_seed(f, 302, Stereo, 960, true, 0, 16)
+    let _ = run_e2e_impaired_seed(f, 303, Mono, 960, false, 20, 16)
+    let _ = run_e2e_impaired_seed(f, 304, Mono, 1920, false, 0, 8)
+}

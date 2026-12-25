@@ -18,8 +18,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-ab12d5dd
-      seed-sha256: 23ce11433df3ae93ae920b2cb94e0fe3cc22eb4975c68245c43f48cd35776f5b
+      seed: bootstrap-58019dfa
+      seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
       paths: |-
         .
         playout
@@ -31,23 +31,32 @@ jobs:
         opus_playout --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus
       required: |-
         hirsel.ai/opus_playout@0/laws/callbacks_match_direct_decode_through_burst_dtx_and_restart
+        hirsel.ai/opus_playout@0/laws/randomized_impaired_link_matches_direct_reference_decoder
+        hirsel.ai/opus_playout@0/laws/untrusted_opus_payload_fuzz_recovers_cleanly_in_bounded_memory
         hirsel.ai/opus_playout@0/laws/wrong_duration_conceals_once_without_leaking_pcm
         hirsel.ai/playout@1/laws/a_cover_must_arrive_and_fit_before_the_deadline
         hirsel.ai/playout@1/laws/drift_changes_sign_without_cutting_the_final_sample
+        hirsel.ai/playout@1/laws/drift_estimation_and_pace_resampling_invariants
         hirsel.ai/playout@1/laws/each_position_advances_the_decoder_once_with_what_has_arrived
         hirsel.ai/playout@1/laws/nothing_from_an_earlier_epoch_is_heard
         hirsel.ai/playout@1/laws/refused_input_and_short_output_leave_the_frame_ready
         hirsel.ai/playout@1/laws/rejoin_discards_the_stalled_backlog_once
         hirsel.ai/playout@1/laws/silence_pauses_and_loss_are_told_apart
+        hirsel.ai/playout@1/laws/state_machine_fuzz_matches_reference_model_and_accounting
+        hirsel.ai/playout@1/laws/wraparound_boundaries_and_clock_jumps_never_overflow_or_trap
         hirsel.ai/voip@1/laws/a_received_silence_packet_is_not_loss
         hirsel.ai/voip@1/laws/bounded_window_and_undrained_batch_refuse_without_consuming
         hirsel.ai/voip@1/laws/burst_loss_and_reorder_use_dred_before_plc
+        hirsel.ai/voip@1/laws/config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs
+        hirsel.ai/voip@1/laws/end_to_end_impaired_link_fuzz_across_configs_and_rollovers
         hirsel.ai/voip@1/laws/fec_recovers_the_missing_tone_not_its_neighbors
         hirsel.ai/voip@1/laws/headless_capture_and_duplex_playout
         hirsel.ai/voip@1/laws/hostile_arrivals_meet_playout_deadlines_in_bounded_memory
         hirsel.ai/voip@1/laws/stereo_tones_cross_rtp_and_srtp_rollover
         hirsel.ai/voip@1/laws/tampering_cannot_poison_replay_or_playout
         hirsel.ai/voip@1/playout_laws/dtx_and_loss_match_the_reference_decoder
+        hirsel.ai/voip@1/playout_laws/voip_codec_untrusted_payload_and_offset_fuzz
+      floors: '{". --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus":12,"playout":10,"opus_playout --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus":4}'
       allow: '{".":"Foreign"}'
       setup: sudo apt-get install -y libpipewire-0.3-0t64
       checks: |-
@@ -66,8 +75,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-ab12d5dd
-          sha256: 634ab2ac560dfa9d6d307d08c1a5c0fdf32ee7864aa3e0c58076545f39c7fd5f
+          seed: bootstrap-58019dfa
+          sha256: 5172e5c6fa623b2b0c3398151f01283da62ae7fb5176a605c005c30e4ad72101
       - name: Run the voip laws
         run: |
           hirsel test . --all --locked --rerun -j 2 --test-timeout 300 --grant Clock \

@@ -154,3 +154,285 @@ fn dtx_and_loss_match_the_reference_decoder(f: Foreign[opus.Opus]) -> Result[(),
     }
     Ok(())
 }
+
+fn fill_nan_sentinel(mut pcm: Bytes, count: u64) noalloc {
+    for i in 0u64 .. count {
+        list.set_word_le(mut pcm, i * 4, 0x7fc00000u32)
+    }
+}
+
+fn assert_all_finite(pcm: Bytes, count: u64) noalloc {
+    assert(list.len(pcm) == count * 4)
+    for i in 0u64 .. count {
+        let v = float.widen(float.from_bits32(list.word_le(pcm, i * 4)))
+        assert(!float.is_nan(v) && !float.is_infinite(v))
+    }
+}
+
+fn make_corrupt_opus(mut plan: std.sim.world.Plan, kind: u64, mut out: Bytes) {
+    list.clear(mut out)
+    if kind == 0 {
+        return
+    }
+    if kind == 1 {
+        // Wrong-duration 10ms SILK / 40ms SILK / 60ms SILK / 2.5ms CELT.
+        let toc: u8 = match std.sim.world.pick(mut plan, 5) {
+            0 => 0x40,
+            1 => 0x50,
+            2 => 0x58,
+            3 => 0x80,
+            _ => 0xf8,
+        }
+        list.push(mut out, toc)
+        let n = std.sim.world.pick(mut plan, 32)
+        for _ in 0u64 .. n {
+            list.push(mut out, int.truncate(std.sim.world.pick(mut plan, 256)))
+        }
+        return
+    }
+    if kind == 2 {
+        // Matching 20ms TOC (SILK/Hybrid/CELT, Mono/Stereo) with adversarial payload bytes.
+        let cfg: u64 = match std.sim.world.pick(mut plan, 6) {
+            0 => 1,
+            1 => 9,
+            2 => 13,
+            3 => 15,
+            4 => 19,
+            _ => 31,
+        }
+        let stereo = std.sim.world.pick(mut plan, 2)
+        list.push(mut out, int.truncate((cfg << 3) | (stereo << 2)))
+        let fill_mode = std.sim.world.pick(mut plan, 4)
+        let n = 1 + std.sim.world.pick(mut plan, 48)
+        for _ in 0u64 .. n {
+            let b: u8 = match fill_mode {
+                0 => 0x00,
+                1 => 0xff,
+                2 => 0x80,
+                _ => int.truncate(std.sim.world.pick(mut plan, 256)),
+            }
+            list.push(mut out, b)
+        }
+        return
+    }
+    if kind == 3 {
+        // Code-3 multi-frame / padding / truncated edge.
+        list.push(mut out, int.truncate((9u64 << 3) | 3))
+        let ctrl: u8 = match std.sim.world.pick(mut plan, 5) {
+            0 => 0x00,
+            1 => 0x41,
+            2 => 0x82,
+            3 => 0xc3,
+            _ => int.truncate(std.sim.world.pick(mut plan, 256)),
+        }
+        list.push(mut out, ctrl)
+        let n = std.sim.world.pick(mut plan, 24)
+        for _ in 0u64 .. n {
+            list.push(mut out, int.truncate(std.sim.world.pick(mut plan, 256)))
+        }
+        return
+    }
+    // 2x10ms = 20ms code-1/code-2 packet with corrupt payload bytes.
+    let code: u64 = 1 + std.sim.world.pick(mut plan, 2)
+    list.push(mut out, int.truncate((8u64 << 3) | code))
+    let n = 1 + std.sim.world.pick(mut plan, 32)
+    for _ in 0u64 .. n {
+        list.push(mut out, int.truncate(std.sim.world.pick(mut plan, 256)))
+    }
+}
+
+/// Fuzz public `voip.decoder` and `voip.codec` callbacks directly with untrusted, empty,
+/// wrong-duration, and corrupt Opus payloads across FEC/DRED/PLC, mismatched offsets, and resets.
+@test
+fn voip_codec_untrusted_payload_and_offset_fuzz(f: Foreign[opus.Opus]) -> Result[(), opus.Error] {
+    // 1. Decoder config rejection boundaries.
+    let bad_frames: List[u64] = [0, 1, 119, 360, 720, 5760, 0xffffffffffffffff]
+    for bad in bad_frames {
+        assert(result.is_err(voip.decoder(f, Mono, bad, 0, false, 0)))
+    }
+    assert(result.is_err(voip.decoder(f, Mono, FRAME, 0, false, -1)))
+    assert(result.is_err(voip.decoder(f, Mono, FRAME, 0, false, opus.DRED_MAX_DURATION_FRAMES + 1)))
+    assert(result.is_err(voip.decoder(f, Mono, FRAME, -1, false, 0)))
+    assert(result.is_err(voip.decoder(f, Mono, FRAME, 11, false, 0)))
+
+    // 2. Explicit regression: wrong-duration (10ms and 40ms) and empty packets MUST conceal
+    //    without leaking stale PCM or failing with InvalidPacket/BufferTooSmall (decode & recover).
+    let mut d_reg = voip.decoder(f, Mono, FRAME, 0, true, 10)?
+    let cb_reg = voip.codec(d_reg)
+    let mut p_reg = result
+        .unwrap(playout
+        .new(playout.Config(
+        format: playout.Format(rate: 48000, channels: 1),
+        frame_samples: FRAME,
+        packet_bytes: 400,
+        window: 8,
+        min_wait_ns: 0,
+        max_wait_ns: 0,
+    )))
+    let mut pcm_reg = hum(0, false)
+    // 10ms packet (0x40), then 40ms packet (0x50), then hole + empty cover, then hole + 10ms cover,
+    // then hole + 40ms cover.
+    let reg_cases: List[
+        (u64, Bytes),
+    ] = [
+        (0, b"\x40"),
+        (1, b"\x50\x01\x02\x03"),
+        (3, b""),
+        (5, b"\x40\x01\x02"),
+        (7, b"\x50\x01\x02\x03"),
+    ]
+    for i in 0u64 .. list.len(reg_cases) {
+        let (seq, pkt) = reg_cases[i]
+        let f_in = playout.Frame(
+            arrival_ns: seq * FRAME_NS,
+            epoch: 0,
+            sequence: seq,
+            time: seq * FRAME,
+            start: seq == 0,
+            silence: false,
+        )
+        assert(result.unwrap(playout.admit(mut p_reg, f_in, pkt)) == Queued)
+        loop {
+            fill_nan_sentinel(mut pcm_reg, FRAME)
+            match playout.play(mut p_reg, mut d_reg, cb_reg, seq * FRAME_NS, mut pcm_reg) {
+                Ok(Some(pl)) => {
+                    assert(pl.source == Concealed)
+                    assert_all_finite(pcm_reg, FRAME)
+                },
+                Ok(None) => break,
+                Error(Codec(e)) => return Error(e),
+                Error(_) => fail("unexpected playout error"),
+            }
+        }
+    }
+
+    // 3. Explicit regression: `recover` called with `offset < d.frame_samples` must NOT underflow!
+    let mut d_off = voip.decoder(f, Mono, FRAME, 0, true, 10)?
+    let cb_off = voip.codec(d_off)
+    let mut pcm_off = hum(0, false)
+    fill_nan_sentinel(mut pcm_off, FRAME)
+    assert(
+        match cb_off.recover(mut d_off, b"\x48\x01\x02", 480, mut pcm_off) {
+            Ok(Unavailable) => true,
+            _ => false,
+        },
+    )
+    // Mismatched PCM buffer size must return BufferTooSmall cleanly, never panic or corrupt.
+    let mut short_pcm: Bytes = list.new()
+    list.fill(mut short_pcm, 480 * 4, 0)
+    assert(
+        match cb_off.decode(mut d_off, b"\x48", mut short_pcm) {
+            Error(BufferTooSmall) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match cb_off.recover(mut d_off, b"\x48", FRAME, mut short_pcm) {
+            Error(BufferTooSmall) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match cb_off.conceal(mut d_off, mut short_pcm) {
+            Error(BufferTooSmall) => true,
+            _ => false,
+        },
+    )
+
+    // 4. Multi-mode PRNG untrusted payload fuzzing across Mono/Stereo, FEC, DRED, and LACE/NoLACE.
+    let mut plan = std.sim.world.plan(8088)
+    let mut enc = opus.encoder(f, Mono)?
+    opus.set_bitrate(mut enc, 32000)?
+    opus.set_fec(mut enc, true)?
+    opus.set_dred_duration(mut enc, 10)?
+    let mut valid_pkts: List[Bytes] = list.new()
+    for i in 0u64 .. 16 {
+        let mut buf: Bytes = list.new()
+        list.fill(mut buf, 400, 0)
+        let n = opus.encode_f32(mut enc, hum(i, true), mut buf)?
+        list.truncate(mut buf, n)
+        list.push(mut valid_pkts, take buf)
+    }
+    let modes: List[
+        (u64, i32, bool, i32),
+    ] = [(1, 0, true, 0), (1, opus.DECODER_COMPLEXITY_LACE, true, 10), (2, 0, true, 10)]
+    let mut corrupt: Bytes = list.with_capacity(400)
+    for mi in 0u64 .. list.len(modes) {
+        let (ch, complexity, fec, dred) = modes[mi]
+        let ch_enum: opus.Channels = if ch == 1 {
+            Mono
+        } else {
+            Stereo
+        }
+        let mut dec = voip.decoder(f, ch_enum, FRAME, complexity, fec, dred)?
+        let cb = voip.codec(dec)
+        let mut p = result
+            .unwrap(playout
+            .new(playout.Config(
+            format: playout.Format(rate: 48000, channels: ch),
+            frame_samples: FRAME,
+            packet_bytes: 400,
+            window: 16,
+            min_wait_ns: 0,
+            max_wait_ns: 40000000,
+        )))
+        let mut pcm: Bytes = list.new()
+        list.fill(mut pcm, FRAME * ch * 4, 0)
+        let mut now_ns: u64 = 0
+        for step in 0u64 .. 120 {
+            now_ns += FRAME_NS
+            let action = std.sim.world.pick(mut plan, 10)
+            if action >= 2 {
+                let kind = std.sim.world.pick(mut plan, 5)
+                let pkt: View[Bytes] = if action < 8 || ch == 2 {
+                    make_corrupt_opus(mut plan, kind, mut corrupt)
+                    view corrupt
+                } else {
+                    view valid_pkts[step % list.len(valid_pkts)]
+                }
+                let f_in = playout.Frame(
+                    arrival_ns: now_ns,
+                    epoch: 0,
+                    sequence: 65530 + step,
+                    time: 0xfffff000 + step * FRAME,
+                    start: step == 0,
+                    silence: list.len(pkt) == 1,
+                )
+                let _ = playout.admit(mut p, f_in, pkt)
+            }
+            let budget = playout.Budget(deadline_ns: now_ns + 10000000, recovery_ns: 2000000)
+            fill_nan_sentinel(mut pcm, FRAME * ch)
+            match playout.play_due(mut p, mut dec, cb, now_ns, budget, mut pcm) {
+                Ok(Some(_)) => assert_all_finite(pcm, FRAME * ch),
+                Ok(None) => {},
+                Error(Codec(e)) => return Error(e),
+                Error(_) => fail("unexpected playout error"),
+            }
+        }
+        // Clean recovery after corrupt burst in a fresh epoch (for mono valid packets).
+        if ch == 1 {
+            for k in 0u64 .. 8 {
+                now_ns += FRAME_NS
+                let f_ok = playout.Frame(
+                    arrival_ns: now_ns,
+                    epoch: 1,
+                    sequence: k,
+                    time: k * FRAME,
+                    start: k == 0,
+                    silence: false,
+                )
+                assert(result.unwrap(playout.admit(mut p, f_ok, valid_pkts[k])) == Queued)
+                fill_nan_sentinel(mut pcm, FRAME)
+                let pl = match playout.play(mut p, mut dec, cb, now_ns, mut pcm) {
+                    Ok(Some(v)) => v,
+                    Ok(None) => fail("expected frame"),
+                    Error(Codec(e)) => return Error(e),
+                    Error(_) => fail("unexpected error"),
+                }
+                assert(pl.source == Received)
+                assert_all_finite(pcm, FRAME)
+            }
+        }
+    }
+    Ok(())
+}

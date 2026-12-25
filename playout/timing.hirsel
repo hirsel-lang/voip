@@ -25,6 +25,20 @@ fn ns_per_second(ppm: i64) -> u64 noalloc {
     int.narrow(1000000000 + ppm * 1000)
 }
 
+// Convert sample count to nanoseconds without overflowing `samples * ns_per_sec` on
+// long gaps or high sample rates. Exact for all rates up to END / ns_per_sec (~16 GHz).
+fn samples_to_ns(samples: u64, rate: u64, ns_per_sec: u64) -> u64 noalloc {
+    let secs = samples / rate
+    let mut rem = samples % rate
+    let mut den = rate
+    let limit = END / ns_per_sec
+    while rem > limit {
+        rem = rem >> 1
+        den = den >> 1
+    }
+    int.saturating_add(int.saturating_mul(secs, ns_per_sec), rem * ns_per_sec / den)
+}
+
 // Compare elapsed times over at least one second of media. Ignore reordered
 // arrivals and don't carry a slope across a talkspurt boundary.
 fn estimate(mut p: Playout, frame: Frame) noalloc {
@@ -42,7 +56,7 @@ fn estimate(mut p: Playout, frame: Frame) noalloc {
     }
     p.anchor = Some(point)
     let elapsed = frame.arrival_ns - base.at_ns
-    let expected = int.saturating_mul(samples, 1000000000) / p.config.format.rate
+    let expected = samples_to_ns(samples, p.config.format.rate, 1000000000)
     if expected == 0 || expected > 10000000000 || elapsed > 20000000000 {
         return
     }

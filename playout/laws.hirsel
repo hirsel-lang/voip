@@ -481,3 +481,1605 @@ fn drift_changes_sign_without_cutting_the_final_sample() {
     }
     assert(total == 250 * FRAME)
 }
+
+const U64_MAX: u64 = 0xffffffffffffffff
+
+fn xorshift64(x: u64) -> u64 noalloc {
+    let mut v = if x == 0 {
+        0x9e3779b97f4a7c15
+    } else {
+        x
+    }
+    v = v ^ (v << 13)
+    v = v ^ (v >> 7)
+    v ^ (v << 17)
+}
+
+fn mix64(acc: u64, x: u64) -> u64 noalloc {
+    xorshift64(acc ^ x ^ 0x9e3779b97f4a7c15)
+}
+
+fn fill_bytes(mut buf: Bytes, n: u64, seed: u64) {
+    list.clear(mut buf)
+    let mut s = xorshift64(seed ^ 0x517cc1b727220a95)
+    for _ in 0u64 .. n {
+        s = xorshift64(s)
+        list.push(mut buf, int.truncate(s >> 24))
+    }
+}
+
+fn is_admit_ok(
+    res: Result[playout.Admission, playout.Refusal],
+    want: playout.Admission,
+) -> bool noalloc {
+    match res {
+        Ok(got) => got == want,
+        Error(_) => false,
+    }
+}
+
+fn is_play_none(res: Result[Option[playout.Played], playout.Error[u64]]) -> bool noalloc {
+    match res {
+        Ok(None) => true,
+        _ => false,
+    }
+}
+
+fn is_play_some(
+    res: Result[Option[playout.Played], playout.Error[u64]],
+    want: playout.Played,
+) -> bool noalloc {
+    match res {
+        Ok(Some(got)) => got == want,
+        _ => false,
+    }
+}
+
+fn is_play_codec_err(
+    res: Result[Option[playout.Played], playout.Error[u64]],
+    code: u64,
+) -> bool noalloc {
+    match res {
+        Error(Codec(c)) => c == code,
+        _ => false,
+    }
+}
+
+fn hash_bytes(data: View[Bytes]) -> u64 noalloc {
+    let mut h: u64 = 0xcbf29ce484222325 ^ list.len(data)
+    for i in 0u64 .. list.len(data) {
+        h = mix64(h, int.widen(data[i]))
+    }
+    h
+}
+
+type ModelPacket {
+    time: u64,
+    start: bool,
+    silence: bool,
+    len: u64,
+    hash: u64
+}
+
+type ModelSlot = MEmpty | MHeld(ModelPacket)
+
+type Model {
+    window: u64,
+    frame_samples: u64,
+    packet_bytes: u64,
+    min_wait_ns: u64,
+    max_wait_ns: u64,
+    epoch: u64,
+    now_ns: u64,
+    started: bool,
+    settled: bool,
+    fresh: bool,
+    next: u64,
+    highest: u64,
+    played: Option[u64],
+    reordered: u64,
+    late: u64,
+    missing: u64,
+    out_of_time: u64,
+    skipped: u64,
+    slots: List[ModelSlot]
+}
+
+fn model_new(cfg: playout.Config) -> Model {
+    let mut slots: List[ModelSlot] = list.new()
+    list.fill(mut slots, cfg.window, MEmpty)
+    Model(
+        window: cfg.window,
+        frame_samples: cfg.frame_samples,
+        packet_bytes: cfg.packet_bytes,
+        min_wait_ns: cfg.min_wait_ns,
+        max_wait_ns: cfg.max_wait_ns,
+        epoch: 0,
+        now_ns: 0,
+        started: false,
+        settled: false,
+        fresh: true,
+        next: 0,
+        highest: 0,
+        played: None,
+        reordered: 0,
+        late: 0,
+        missing: 0,
+        out_of_time: 0,
+        skipped: 0,
+        slots: take slots,
+    )
+}
+
+fn model_begin(mut m: Model, epoch: u64) noalloc {
+    m.epoch = epoch
+    m.started = false
+    m.settled = false
+    m.fresh = true
+    m.played = None
+    m.reordered = 0
+    m.late = 0
+    m.missing = 0
+    m.out_of_time = 0
+    m.skipped = 0
+}
+
+fn model_follows(m: Model, earlier: u64, later: u64, positions: u64) -> bool noalloc {
+    later >= earlier && (later - earlier) / m.frame_samples >= positions
+}
+
+fn model_held_after(m: Model, position: u64) -> Option[(u64, ModelPacket)] noalloc {
+    for i in position + 1 .. m.highest + 1 {
+        if let MHeld(pkt) = m.slots[i % m.window] {
+            return Some((i, pkt))
+        }
+    }
+    None
+}
+
+fn model_consistent(m: Model, position: u64, time: u64) -> bool noalloc {
+    if !m.started {
+        return true
+    }
+    let mut before: Option[(u64, u64)] = None
+    if position >= m.next {
+        if let Some(played) = m.played {
+            before = Some((m.next - 1, played))
+        }
+        let mut i = order.min(position, m.highest + 1)
+        while i > m.next {
+            i -= 1
+            if let MHeld(pkt) = m.slots[i % m.window] {
+                before = Some((i, pkt.time))
+                break
+            }
+        }
+    }
+    if let Some((i, earlier)) = before {
+        if !model_follows(m, earlier, time, position - i) {
+            return false
+        }
+    }
+    let from = if position < m.next {
+        m.next - 1
+    } else {
+        position
+    }
+    if let Some((i, pkt)) = model_held_after(m, from) {
+        return model_follows(m, time, pkt.time, i - position)
+    }
+    true
+}
+
+fn model_fits(m: Model, epoch: u64, seq: u64) -> bool noalloc {
+    if epoch < m.epoch || seq == U64_MAX {
+        return false
+    }
+    if epoch > m.epoch || !m.started {
+        return true
+    }
+    if seq < m.next && (m.settled || m.highest - seq >= m.window) {
+        return true
+    }
+    let lo = order.min(seq, m.next)
+    let hi = order.max(seq, m.highest) + 1
+    hi - lo <= m.window
+}
+
+type FaultMode: key =
+    FNormal
+    | FDamaged
+    | FAttempted
+    | FUnavailable
+    | FFailReset
+    | FFailDecode
+    | FFailRecover
+    | FFailConceal
+
+type Probe {
+    mode: FaultMode,
+    resets: u64,
+    decodes: u64,
+    recovers: u64,
+    conceals: u64,
+    last_kind: u64,
+    last_len: u64,
+    last_hash: u64,
+    last_back: u64,
+    digest: u64
+}
+
+fn probe_new() -> Probe noalloc {
+    Probe(
+        mode: FNormal,
+        resets: 0,
+        decodes: 0,
+        recovers: 0,
+        conceals: 0,
+        last_kind: 0,
+        last_len: 0,
+        last_hash: 0,
+        last_back: 0,
+        digest: 0x123456789abcdef0,
+    )
+}
+
+fn probe_codec(reach: u64) -> playout.Codec[Probe, u64] noalloc {
+    playout.Codec(
+        max_steps: 2,
+        recovery_samples: reach,
+        decode: fn(
+            mut d: Probe,
+            packet: View[Bytes],
+            mut pcm: Bytes,
+        ) -> Result[playout.Decoded, u64] {
+            let h = hash_bytes(packet)
+            d.decodes += 1
+            d.last_kind = 1
+            d.last_len = list.len(packet)
+            d.last_hash = h
+            d.digest = mix64(d.digest, h ^ d.last_len)
+            match d.mode {
+                FFailDecode => Error(1),
+                FDamaged => Ok(Damaged),
+                _ => Ok(Whole),
+            }
+        },
+        recover: fn(
+            mut d: Probe,
+            packet: View[Bytes],
+            back: u64,
+            mut pcm: Bytes,
+        ) -> Result[playout.Recovery, u64] {
+            let h = hash_bytes(packet)
+            d.recovers += 1
+            d.last_kind = 2
+            d.last_len = list.len(packet)
+            d.last_hash = h
+            d.last_back = back
+            d.digest = mix64(d.digest, h ^ back)
+            match d.mode {
+                FFailRecover => Error(2),
+                FAttempted => Ok(Attempted),
+                FUnavailable => Ok(Unavailable),
+                _ => Ok(Recovered),
+            }
+        },
+        conceal: fn(mut d: Probe, mut pcm: Bytes) -> Result[(), u64] {
+            d.conceals += 1
+            d.last_kind = 3
+            d.digest = mix64(d.digest, 0xcccc)
+            match d.mode {
+                FFailConceal => Error(3),
+                _ => Ok(()),
+            }
+        },
+        reset: fn(mut d: Probe) -> Result[(), u64] {
+            d.resets += 1
+            d.last_kind = 4
+            d.digest = mix64(d.digest, 0xaaaa)
+            match d.mode {
+                FFailReset => Error(4),
+                _ => Ok(()),
+            }
+        },
+    )
+}
+
+fn check_stats(p: playout.Playout, m: Model) noalloc {
+    let s = playout.stats(p)
+    assert(s.reordered == m.reordered)
+    assert(s.late == m.late)
+    assert(s.missing == m.missing)
+    assert(s.out_of_time == m.out_of_time)
+    assert(s.skipped == m.skipped)
+    assert(s.drift_ppm >= -120000 && s.drift_ppm <= 120000)
+    assert(playout.now_ns(p) == m.now_ns)
+    let w = playout.wait_ns(p)
+    assert(w >= m.min_wait_ns && w <= m.max_wait_ns)
+}
+
+fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
+    let mut plan = std.sim.world.plan(seed)
+    let windows: List[u64] = [1, 2, 4, 8, 16, 64]
+    let frames_list: List[u64] = [120, 240, 480, 960, 1920, 2880]
+    let rates: List[u64] = [8000, 16000, 32000, 48000]
+    let window = windows[std.sim.world.pick(mut plan, list.len(windows))]
+    let frame_samples = frames_list[std.sim.world.pick(mut plan, list.len(frames_list))]
+    let rate = rates[std.sim.world.pick(mut plan, list.len(rates))]
+    let channels = 1 + std.sim.world.pick(mut plan, 2)
+    let packet_bytes = 8 + std.sim.world.pick(mut plan, 64)
+    let min_wait = std.sim.world.pick(mut plan, 4) * 10000000
+    let max_wait = min_wait + std.sim.world.pick(mut plan, 5) * 20000000
+    let reach = std.sim.world.pick(mut plan, 4) * frame_samples
+    let cfg = playout.Config(
+        format: playout.Format(rate: rate, channels: channels),
+        frame_samples: frame_samples,
+        packet_bytes: packet_bytes,
+        window: window,
+        min_wait_ns: min_wait,
+        max_wait_ns: max_wait,
+    )
+    let mut p = result.unwrap(playout.new(cfg))
+    let mut m = model_new(cfg)
+    let mut probe = probe_new()
+    let codec = probe_codec(reach)
+    let mut pcm: Bytes = list.new()
+    list.fill(mut pcm, frame_samples * 4 * channels, 0)
+    let mut bad_pcm: Bytes = list.new()
+    list.fill(mut bad_pcm, frame_samples * 4 * channels - 1, 0)
+    let mut payload: Bytes = list.with_capacity(packet_bytes + 8)
+    let mut base_seq: u64 = match std.sim.world.pick(mut plan, 4) {
+        0 => 0,
+        1 => 65530,
+        2 => 0x100000000,
+        _ => U64_MAX - 128,
+    }
+    let mut base_time: u64 = match std.sim.world.pick(mut plan, 3) {
+        0 => 0,
+        1 => 0xfffff000,
+        _ => 0x1000000000,
+    }
+    let mut now: u64 = 1000000000
+    let mut seq_cursor: u64 = base_seq
+    let mut time_cursor: u64 = base_time
+    let mut trace: u64 = seed ^ 0xabcdef0123456789
+    let mut played_in_epoch: u64 = 0
+    let mut last_played_seq: Option[u64] = None
+    let mut last_played_time: Option[u64] = None
+    let mut burst_skip: u64 = 0
+    let _ = result.unwrap(
+        bound bytes 0 {
+            for step in 0u64 .. steps {
+                check_stats(p, m)
+                let op = std.sim.world.pick(mut plan, 100)
+                if op < 48 {
+                    // Admit: normal, burst loss, reorder, duplicate, late, far-future, bad time,
+                    // oversized, zero-len, silence/DTX pause, backward clock, or epoch bump.
+                    let dt = match std.sim.world.pick(mut plan, 10) {
+                        0 => 0u64,
+                        1 => 1000000000u64,
+                        _ => std.sim.world.pick(mut plan, 35000000),
+                    }
+                    let arrival_ns = if std.sim.world.pick(mut plan, 25) == 0 && now > 0 {
+                        now - 1
+                    } else {
+                        now + dt
+                    }
+                    let epoch_pick = std.sim.world.pick(mut plan, 60)
+                    let epoch = if epoch_pick == 0 && m.epoch > 0 {
+                        m.epoch - 1
+                    } else if epoch_pick == 1 {
+                        m.epoch + 1 + std.sim.world.pick(mut plan, 3)
+                    } else {
+                        m.epoch
+                    }
+                    let mut seq = seq_cursor
+                    let mut ftime = time_cursor
+                    let mut start = false
+                    let silence = std.sim.world.pick(mut plan, 6) == 0
+                    if epoch > m.epoch {
+                        seq = if std.sim.world.pick(mut plan, 2) == 0 {
+                            65532
+                        } else {
+                            std.sim.world.pick(mut plan, 1000)
+                        }
+                        ftime = 0xfffffc00 + std.sim.world.pick(mut plan, 10) * frame_samples
+                        start = true
+                    } else {
+                        let shape = std.sim.world.pick(mut plan, 12)
+                        if shape < 5 {
+                            if burst_skip == 0 && std.sim.world.pick(mut plan, 5) == 0 {
+                                burst_skip = 1 + std.sim.world.pick(mut plan, 4)
+                            }
+                            let skip = if burst_skip > 0 {
+                                let k = burst_skip
+                                burst_skip = 0
+                                k
+                            } else {
+                                0u64
+                            }
+                            let pause = if std.sim.world.pick(mut plan, 8) == 0 {
+                                start = true
+                                1 + std.sim.world.pick(mut plan, 6)
+                            } else {
+                                0u64
+                            }
+                            let delta = 1 + skip
+                            if seq_cursor <= U64_MAX - 1 - delta {
+                                seq = seq_cursor + delta
+                                ftime = time_cursor + (delta + pause) * frame_samples
+                            } else {
+                                seq = U64_MAX
+                            }
+                        } else if shape < 8 {
+                            // Reorder or duplicate or late relative to highest/next.
+                            let back = std.sim.world.pick(mut plan, window + 6)
+                            if m.started && m.highest >= back {
+                                seq = m.highest - back
+                                if let MHeld(pkt) = m.slots[m.highest % m.window] {
+                                    let need = back * frame_samples
+                                    if pkt.time >= need {
+                                        ftime = pkt.time - need
+                                    } else {
+                                        ftime = 0
+                                    }
+                                }
+                            }
+                        } else if shape == 8 {
+                            // Far-future outside window or END.
+                            if std.sim.world.pick(mut plan, 4) == 0 {
+                                seq = U64_MAX
+                            } else if m.started && m.next <= U64_MAX - 1 - window - 5 {
+                                seq = m.next + window + std.sim.world.pick(mut plan, 5)
+                                ftime = time_cursor + (window + 10) * frame_samples
+                            }
+                        } else if shape == 9 {
+                            // Deliberate timestamp inconsistency.
+                            if m.started && m.highest < U64_MAX - 2 {
+                                seq = m.highest + 1
+                                ftime = if time_cursor > 0 {
+                                    time_cursor - 1
+                                } else {
+                                    0
+                                }
+                            }
+                        } else {
+                            // Re-admit an earlier sequence before settle or exact duplicate.
+                            if m.started && m.next > 0 {
+                                seq = m.next - 1
+                                ftime = if time_cursor >= frame_samples {
+                                    time_cursor - frame_samples
+                                } else {
+                                    0
+                                }
+                            }
+                        }
+                    }
+                    let plen = match std.sim.world.pick(mut plan, 10) {
+                        0 => 0u64,
+                        1 => packet_bytes,
+                        2 => packet_bytes + 1,
+                        _ => 1 + std.sim.world.pick(mut plan, packet_bytes),
+                    }
+                    fill_bytes(mut payload, plen, seed ^ step ^ seq)
+                    let phash = hash_bytes(view payload)
+                    assert(playout.fits(p, epoch, seq) == model_fits(m, epoch, seq))
+                    let frame = playout.Frame(
+                        arrival_ns: arrival_ns,
+                        epoch: epoch,
+                        sequence: seq,
+                        time: ftime,
+                        start: start,
+                        silence: silence,
+                    )
+                    let before_wait = playout.wait_ns(p)
+                    let res = playout.admit(mut p, frame, payload)
+                    // Predict exact model outcome.
+                    if arrival_ns < m.now_ns {
+                        assert(
+                            match res {
+                                Error(Clock) => true,
+                                _ => false,
+                            },
+                        )
+                        assert(playout.wait_ns(p) == before_wait)
+                    } else if plen > m.packet_bytes {
+                        assert(
+                            match res {
+                                Error(PacketSize) => true,
+                                _ => false,
+                            },
+                        )
+                        assert(playout.wait_ns(p) == before_wait)
+                    } else if seq == U64_MAX {
+                        assert(
+                            match res {
+                                Error(Window) => true,
+                                _ => false,
+                            },
+                        )
+                        assert(playout.wait_ns(p) == before_wait)
+                    } else if epoch < m.epoch {
+                        assert(
+                            match res {
+                                Error(Epoch) => true,
+                                _ => false,
+                            },
+                        )
+                        assert(playout.wait_ns(p) == before_wait)
+                    } else {
+                        let epoch_bumped = epoch > m.epoch
+                        if epoch_bumped {
+                            model_begin(mut m, epoch)
+                            played_in_epoch = 0
+                            last_played_seq = None
+                            last_played_time = None
+                        }
+                        if !model_fits(m, epoch, seq) {
+                            assert(
+                                match res {
+                                    Error(Window) => true,
+                                    _ => false,
+                                },
+                            )
+                            assert(playout.wait_ns(p) == before_wait)
+                        } else if m.started
+                            && seq < m.next
+                            && (m.settled || m.highest - seq >= m.window) {
+                            assert(is_admit_ok(res, Late))
+                            m.late += 1
+                            m.now_ns = arrival_ns
+                            now = arrival_ns
+                        } else if m.started
+                            && seq >= m.next
+                            && seq <= m.highest
+                            && (
+                                match m.slots[seq % m.window] {
+                                    MHeld(_) => true,
+                                    MEmpty => false,
+                                }
+                            ) {
+                            assert(is_admit_ok(res, Duplicate))
+                            m.now_ns = arrival_ns
+                            now = arrival_ns
+                        } else if !model_consistent(m, seq, ftime) {
+                            assert(
+                                match res {
+                                    Error(Time) => true,
+                                    _ => false,
+                                },
+                            )
+                            assert(playout.wait_ns(p) == before_wait)
+                        } else {
+                            assert(is_admit_ok(res, Queued))
+                            m.now_ns = arrival_ns
+                            now = arrival_ns
+                            if epoch_bumped {
+                                assert(playout.wait_ns(p) == m.min_wait_ns)
+                            }
+                            if !m.started {
+                                m.started = true
+                                m.next = seq
+                                m.highest = seq
+                            } else if seq > m.highest {
+                                for i in m.highest + 1 .. seq {
+                                    m.slots[i % m.window] = MEmpty
+                                }
+                                m.highest = seq
+                            } else {
+                                m.reordered += 1
+                            }
+                            if seq < m.next {
+                                for i in seq + 1 .. m.next {
+                                    m.slots[i % m.window] = MEmpty
+                                }
+                                m.next = seq
+                            }
+                            m.slots[
+                                seq % m.window
+                            ] = MHeld(ModelPacket(
+                                time: ftime,
+                                start: start,
+                                silence: silence,
+                                len: plen,
+                                hash: phash,
+                            ))
+                            seq_cursor = m.highest
+                            if let MHeld(pkt) = m.slots[m.highest % m.window] {
+                                time_cursor = pkt.time
+                            }
+                        }
+                    }
+                    trace = mix64(trace, step ^ seq)
+                } else if op < 88 {
+                    // Play / play_until / play_due with occasional clock/frame-size/codec faults.
+                    let dt = match std.sim.world.pick(mut plan, 8) {
+                        0 => 0u64,
+                        1 => max_wait + 10000000,
+                        _ => std.sim.world.pick(mut plan, 40000000),
+                    }
+                    let play_now = if std.sim.world.pick(mut plan, 25) == 0 && now > 0 {
+                        now - 1
+                    } else {
+                        now + dt
+                    }
+                    let bad_buf = std.sim.world.pick(mut plan, 25) == 0
+                    let due = std.sim.world.pick(mut plan, 4) == 0
+                    let budget = match std.sim.world.pick(mut plan, 5) {
+                        0 => playout.Budget(deadline_ns: U64_MAX, recovery_ns: 0),
+                        1 => playout.Budget(deadline_ns: play_now, recovery_ns: 1),
+                        2 => playout.Budget(
+                            deadline_ns: int.saturating_add(play_now, 5000000),
+                            recovery_ns: 5000000,
+                        ),
+                        3 => playout.Budget(
+                            deadline_ns: int.saturating_sub(play_now, 1),
+                            recovery_ns: 0,
+                        ),
+                        _ => playout.Budget(
+                            deadline_ns: int.saturating_add(play_now, 1000000),
+                            recovery_ns: 2000000,
+                        ),
+                    }
+                    probe.mode = match std.sim.world.pick(mut plan, 20) {
+                        0 => FDamaged,
+                        1 => FAttempted,
+                        2 => FUnavailable,
+                        3 => FFailReset,
+                        4 => FFailDecode,
+                        5 => FFailRecover,
+                        6 => FFailConceal,
+                        _ => FNormal,
+                    }
+                    let was_ready = playout.ready(p, play_now)
+                    let prev_resets = probe.resets
+                    let prev_decodes = probe.decodes
+                    let prev_recovers = probe.recovers
+                    let prev_conceals = probe.conceals
+                    let res = if bad_buf {
+                        if due {
+                            playout.play_due(mut p, mut probe, codec, play_now, budget, mut bad_pcm)
+                        } else {
+                            playout.play_until(
+                                mut p,
+                                mut probe,
+                                codec,
+                                play_now,
+                                budget,
+                                mut bad_pcm,
+                            )
+                        }
+                    } else if due {
+                        playout.play_due(mut p, mut probe, codec, play_now, budget, mut pcm)
+                    } else {
+                        playout.play_until(mut p, mut probe, codec, play_now, budget, mut pcm)
+                    }
+                    if play_now < m.now_ns {
+                        assert(
+                            match res {
+                                Error(Clock) => true,
+                                _ => false,
+                            },
+                        )
+                        assert(
+                            probe.resets == prev_resets
+                                && probe.decodes == prev_decodes
+                                && probe.recovers == prev_recovers
+                                && probe.conceals == prev_conceals,
+                        )
+                    } else if bad_buf {
+                        assert(
+                            match res {
+                                Error(FrameSize) => true,
+                                _ => false,
+                            },
+                        )
+                        assert(
+                            probe.resets == prev_resets
+                                && probe.decodes == prev_decodes
+                                && probe.recovers == prev_recovers
+                                && probe.conceals == prev_conceals,
+                        )
+                    } else {
+                        m.now_ns = play_now
+                        now = play_now
+                        if !was_ready {
+                            if !due || !m.settled || m.next == U64_MAX {
+                                assert(is_play_none(res))
+                            } else if m.next > m.highest {
+                                let last = option.unwrap(m.played)
+                                if last > U64_MAX - m.frame_samples {
+                                    assert(is_play_none(res))
+                                } else {
+                                    let seq = m.next
+                                    let time = last + m.frame_samples
+                                    m.highest = seq
+                                    m.played = Some(time)
+                                    m.next += 1
+                                    m.missing += 1
+                                    assert(probe.conceals == prev_conceals + 1)
+                                    if let Some(prev_s) = last_played_seq {
+                                        assert(seq == prev_s + 1)
+                                    }
+                                    if let Some(prev_t) = last_played_time {
+                                        assert(time >= prev_t + m.frame_samples)
+                                    }
+                                    last_played_seq = Some(seq)
+                                    last_played_time = Some(time)
+                                    if probe.mode == FFailConceal {
+                                        assert(is_play_codec_err(res, 3))
+                                    } else {
+                                        assert(is_play_some(
+                                            res,
+                                            playout.Played(
+                                                epoch: m.epoch,
+                                                sequence: seq,
+                                                time: time,
+                                                source: Concealed,
+                                            ),
+                                        ))
+                                        played_in_epoch += 1
+                                        trace = mix64(trace, seq ^ time)
+                                    }
+                                }
+                            } else {
+                                // `due` commits an unready Missing slot with a later Held cover.
+                                if m.fresh {
+                                    assert(probe.resets == prev_resets + 1)
+                                    if probe.mode == FFailReset {
+                                        assert(is_play_codec_err(res, 4))
+                                        continue
+                                    }
+                                    m.fresh = false
+                                }
+                                let pos = m.next
+                                m.settled = true
+                                m.next += 1
+                                let (at, cover) = option.unwrap(model_held_after(m, pos))
+                                let time = if cover.start {
+                                    option.unwrap(m.played) + m.frame_samples
+                                } else {
+                                    cover.time - (at - pos) * m.frame_samples
+                                }
+                                let back = cover.time - time
+                                m.played = Some(time)
+                                m.missing += 1
+                                if let Some(prev_s) = last_played_seq {
+                                    assert(pos == prev_s + 1)
+                                }
+                                if let Some(prev_t) = last_played_time {
+                                    assert(time >= prev_t + m.frame_samples)
+                                }
+                                last_played_seq = Some(pos)
+                                last_played_time = Some(time)
+                                let eligible = back <= reach
+                                let fits_budget = play_now <= budget.deadline_ns
+                                    && budget.recovery_ns <= budget.deadline_ns - play_now
+                                if eligible && !fits_budget {
+                                    m.out_of_time += 1
+                                }
+                                if eligible && fits_budget {
+                                    assert(probe.recovers == prev_recovers + 1)
+                                    assert(
+                                        probe.last_len == cover.len
+                                            && probe.last_hash == cover.hash
+                                            && probe.last_back == back,
+                                    )
+                                    if probe.mode == FFailRecover {
+                                        assert(is_play_codec_err(res, 2))
+                                        continue
+                                    }
+                                    if probe.mode == FUnavailable {
+                                        assert(probe.conceals == prev_conceals + 1)
+                                        assert(is_play_some(
+                                            res,
+                                            playout.Played(
+                                                epoch: m.epoch,
+                                                sequence: pos,
+                                                time: time,
+                                                source: Concealed,
+                                            ),
+                                        ))
+                                    } else if probe.mode == FAttempted {
+                                        assert(is_play_some(
+                                            res,
+                                            playout.Played(
+                                                epoch: m.epoch,
+                                                sequence: pos,
+                                                time: time,
+                                                source: Attempted,
+                                            ),
+                                        ))
+                                    } else {
+                                        assert(is_play_some(
+                                            res,
+                                            playout.Played(
+                                                epoch: m.epoch,
+                                                sequence: pos,
+                                                time: time,
+                                                source: Recovered,
+                                            ),
+                                        ))
+                                    }
+                                } else {
+                                    assert(probe.conceals == prev_conceals + 1)
+                                    if probe.mode == FFailConceal {
+                                        assert(is_play_codec_err(res, 3))
+                                        continue
+                                    }
+                                    assert(is_play_some(
+                                        res,
+                                        playout.Played(
+                                            epoch: m.epoch,
+                                            sequence: pos,
+                                            time: time,
+                                            source: Concealed,
+                                        ),
+                                    ))
+                                }
+                                played_in_epoch += 1
+                                trace = mix64(trace, pos ^ time)
+                            }
+                        } else {
+                            // `ready(p, play_now)` was true!
+                            if m.fresh {
+                                assert(probe.resets == prev_resets + 1)
+                                if probe.mode == FFailReset {
+                                    assert(is_play_codec_err(res, 4))
+                                    continue
+                                }
+                                m.fresh = false
+                            }
+                            let pos = m.next
+                            m.settled = true
+                            m.next += 1
+                            match m.slots[pos % m.window] {
+                                MHeld(pkt) => {
+                                    m.played = Some(pkt.time)
+                                    if let Some(prev_s) = last_played_seq {
+                                        assert(pos == prev_s + 1)
+                                    }
+                                    if let Some(prev_t) = last_played_time {
+                                        assert(pkt.time >= prev_t + m.frame_samples)
+                                    }
+                                    last_played_seq = Some(pos)
+                                    last_played_time = Some(pkt.time)
+                                    assert(probe.decodes == prev_decodes + 1)
+                                    assert(probe.last_len == pkt.len && probe.last_hash == pkt.hash)
+                                    if probe.mode == FFailDecode {
+                                        assert(is_play_codec_err(res, 1))
+                                        continue
+                                    }
+                                    let expected_src: playout.Source = if probe.mode == FDamaged {
+                                        assert(probe.conceals == prev_conceals + 1)
+                                        Concealed
+                                    } else if pkt.silence {
+                                        Silence
+                                    } else {
+                                        Received
+                                    }
+                                    assert(is_play_some(
+                                        res,
+                                        playout.Played(
+                                            epoch: m.epoch,
+                                            sequence: pos,
+                                            time: pkt.time,
+                                            source: expected_src,
+                                        ),
+                                    ))
+                                    played_in_epoch += 1
+                                    trace = mix64(trace, pos ^ pkt.time)
+                                },
+                                MEmpty => {
+                                    let (at, cover) = option.unwrap(model_held_after(m, pos))
+                                    let time = if cover.start {
+                                        option.unwrap(m.played) + m.frame_samples
+                                    } else {
+                                        cover.time - (at - pos) * m.frame_samples
+                                    }
+                                    let back = cover.time - time
+                                    m.played = Some(time)
+                                    m.missing += 1
+                                    if let Some(prev_s) = last_played_seq {
+                                        assert(pos == prev_s + 1)
+                                    }
+                                    if let Some(prev_t) = last_played_time {
+                                        assert(time >= prev_t + m.frame_samples)
+                                    }
+                                    last_played_seq = Some(pos)
+                                    last_played_time = Some(time)
+                                    let eligible = back <= reach
+                                    let fits_budget = play_now <= budget.deadline_ns
+                                        && budget.recovery_ns <= budget.deadline_ns - play_now
+                                    if eligible && !fits_budget {
+                                        m.out_of_time += 1
+                                    }
+                                    if eligible && fits_budget {
+                                        assert(probe.recovers == prev_recovers + 1)
+                                        assert(
+                                            probe.last_len == cover.len
+                                                && probe.last_hash == cover.hash
+                                                && probe.last_back == back,
+                                        )
+                                        if probe.mode == FFailRecover {
+                                            assert(is_play_codec_err(res, 2))
+                                            continue
+                                        }
+                                        let expected_src: playout.Source = match probe.mode {
+                                            FUnavailable => {
+                                                assert(probe.conceals == prev_conceals + 1)
+                                                Concealed
+                                            },
+                                            FAttempted => Attempted,
+                                            _ => Recovered,
+                                        }
+                                        assert(is_play_some(
+                                            res,
+                                            playout.Played(
+                                                epoch: m.epoch,
+                                                sequence: pos,
+                                                time: time,
+                                                source: expected_src,
+                                            ),
+                                        ))
+                                    } else {
+                                        assert(probe.conceals == prev_conceals + 1)
+                                        if probe.mode == FFailConceal {
+                                            assert(is_play_codec_err(res, 3))
+                                            continue
+                                        }
+                                        assert(is_play_some(
+                                            res,
+                                            playout.Played(
+                                                epoch: m.epoch,
+                                                sequence: pos,
+                                                time: time,
+                                                source: Concealed,
+                                            ),
+                                        ))
+                                    }
+                                    played_in_epoch += 1
+                                    trace = mix64(trace, pos ^ time)
+                                },
+                            }
+                        }
+                    }
+                } else if op < 95 {
+                    // Rejoin backlog skip.
+                    let got = playout.rejoin(mut p)
+                    let want = if !m.started || m.next >= m.highest {
+                        0u64
+                    } else {
+                        let s = m.highest - m.next
+                        m.skipped += s
+                        m.next = m.highest
+                        m.played = None
+                        m.fresh = true
+                        m.settled = true
+                        last_played_seq = None
+                        last_played_time = None
+                        s
+                    }
+                    assert(got == want)
+                    trace = mix64(trace, got)
+                } else {
+                    // Explicit reset (same, higher, or invalid lower epoch).
+                    let delta = std.sim.world.pick(mut plan, 4)
+                    if delta == 0 && m.epoch > 0 {
+                        assert(
+                            match playout.reset(mut p, m.epoch - 1) {
+                                Error(Epoch) => true,
+                                _ => false,
+                            },
+                        )
+                    } else {
+                        let new_epoch = m.epoch + delta
+                        assert(result.is_ok(playout.reset(mut p, new_epoch)))
+                        model_begin(mut m, new_epoch)
+                        played_in_epoch = 0
+                        last_played_seq = None
+                        last_played_time = None
+                        seq_cursor = base_seq
+                        time_cursor = base_time
+                        assert(playout.wait_ns(p) == m.min_wait_ns)
+                    }
+                }
+            }
+        },
+    )
+    check_stats(p, m)
+    (mix64(trace, probe.digest ^ played_in_epoch), playout.stats(p))
+}
+
+/// Multi-thousand-step model-based state-machine fuzzing across configs, burst loss, reordering,
+/// duplicates, late/out-of-window packets, DTX pauses, codec faults, rejoin, and epoch resets.
+@test
+fn state_machine_fuzz_matches_reference_model_and_accounting() {
+    let mut total_reordered = 0u64
+    let mut total_late = 0u64
+    let mut total_missing = 0u64
+    let mut total_out_of_time = 0u64
+    let mut total_skipped = 0u64
+    for seed in 0u64 .. 16 {
+        let (digest1, stats1) = run_fuzz_session(seed + 100, 450)
+        // Deterministic replay check on a subset of seeds.
+        if seed < 4 {
+            let (digest2, stats2) = run_fuzz_session(seed + 100, 450)
+            assert(digest1 == digest2)
+            assert(stats1.drift_ppm == stats2.drift_ppm)
+            assert(stats1.reordered == stats2.reordered)
+            assert(stats1.late == stats2.late)
+            assert(stats1.missing == stats2.missing)
+            assert(stats1.out_of_time == stats2.out_of_time)
+            assert(stats1.skipped == stats2.skipped)
+        }
+        total_reordered += stats1.reordered
+        total_late += stats1.late
+        total_missing += stats1.missing
+        total_out_of_time += stats1.out_of_time
+        total_skipped += stats1.skipped
+    }
+    assert(
+        total_reordered > 0
+            && total_late > 0
+            && total_missing > 0
+            && total_out_of_time > 0
+            && total_skipped > 0,
+    )
+}
+
+/// Sequence/timestamp wraparound, u64/END arithmetic limits, huge clock jumps, and config edges
+/// never overflow, underflow, trap, or violate playout invariants.
+@test
+fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), playout.Error[()]] {
+    // 1. Config rejection boundaries.
+    let bad_configs: List[
+        playout.Config,
+    ] = [
+        playout.Config(
+            format: playout.Format(rate: 0, channels: 1),
+            frame_samples: 960,
+            packet_bytes: 64,
+            window: 8,
+            min_wait_ns: 0,
+            max_wait_ns: 0,
+        ),
+        playout.Config(
+            format: playout.Format(rate: 48000, channels: 0),
+            frame_samples: 960,
+            packet_bytes: 64,
+            window: 8,
+            min_wait_ns: 0,
+            max_wait_ns: 0,
+        ),
+        playout.Config(
+            format: playout.Format(rate: 48000, channels: 3),
+            frame_samples: 960,
+            packet_bytes: 64,
+            window: 8,
+            min_wait_ns: 0,
+            max_wait_ns: 0,
+        ),
+        playout.Config(
+            format: playout.Format(rate: 48000, channels: 1),
+            frame_samples: 0,
+            packet_bytes: 64,
+            window: 8,
+            min_wait_ns: 0,
+            max_wait_ns: 0,
+        ),
+        playout.Config(
+            format: playout.Format(rate: 48000, channels: 2),
+            frame_samples: U64_MAX / 8 + 1,
+            packet_bytes: 64,
+            window: 8,
+            min_wait_ns: 0,
+            max_wait_ns: 0,
+        ),
+        playout.Config(
+            format: playout.Format(rate: 48000, channels: 1),
+            frame_samples: 960,
+            packet_bytes: 0,
+            window: 8,
+            min_wait_ns: 0,
+            max_wait_ns: 0,
+        ),
+        playout.Config(
+            format: playout.Format(rate: 48000, channels: 1),
+            frame_samples: 960,
+            packet_bytes: 64,
+            window: 0,
+            min_wait_ns: 0,
+            max_wait_ns: 0,
+        ),
+        playout.Config(
+            format: playout.Format(rate: 48000, channels: 1),
+            frame_samples: 960,
+            packet_bytes: 64,
+            window: 32769,
+            min_wait_ns: 0,
+            max_wait_ns: 0,
+        ),
+        playout.Config(
+            format: playout.Format(rate: 48000, channels: 1),
+            frame_samples: 960,
+            packet_bytes: 64,
+            window: 8,
+            min_wait_ns: 100,
+            max_wait_ns: 99,
+        ),
+    ]
+    for cfg in bad_configs {
+        assert(
+            match playout.new(cfg) {
+                Error(Config) => true,
+                _ => false,
+            },
+        )
+    }
+    // Overflowing window * packet_bytes must refuse via Capacity rather than wrapping.
+    assert(
+        match playout
+            .new(playout.Config(
+            format: playout.Format(rate: 48000, channels: 1),
+            frame_samples: 960,
+            packet_bytes: U64_MAX,
+            window: 2,
+            min_wait_ns: 0,
+            max_wait_ns: 0,
+        )) {
+            Error(Capacity(_)) => true,
+            _ => false,
+        },
+    )
+
+    // 2. Maximum window (32768) with 1-byte packets and minimum window (1) both work cleanly.
+    let mut big_win = result
+        .unwrap(playout
+        .new(playout.Config(
+        format: playout.Format(rate: 48000, channels: 1),
+        frame_samples: 120,
+        packet_bytes: 1,
+        window: 32768,
+        min_wait_ns: 0,
+        max_wait_ns: 0,
+    )))
+    let mut pcm120: Bytes = list.new()
+    list.fill(mut pcm120, 120 * 4, 0)
+    let mut d = Script(steps: list.new())
+    assert(
+        result
+            .unwrap(playout.admit(
+            mut big_win,
+            playout.Frame(
+                arrival_ns: 0,
+                epoch: 0,
+                sequence: 0,
+                time: 0,
+                start: true,
+                silence: false,
+            ),
+            b"\x01",
+        ))
+            == Queued,
+    )
+    assert(playout.fits(big_win, 0, 32767))
+    assert(!playout.fits(big_win, 0, 32768))
+
+    // 3. Sequences at END - 2, END - 1, END and timestamps at END - 2*FRAME .. END + clock at END.
+    let mut p = queue(8)
+    let mut pcm = hum(0, false)
+    let codec = scripted(FRAME * 2)
+    let f_end = playout.Frame(
+        arrival_ns: U64_MAX - 1000,
+        epoch: 0,
+        sequence: U64_MAX,
+        time: 0,
+        start: false,
+        silence: false,
+    )
+    assert(!playout.fits(p, 0, U64_MAX))
+    assert(
+        match playout.admit(mut p, f_end, numbered(0)) {
+            Error(Window) => true,
+            _ => false,
+        },
+    )
+    // Admit END - 1 first, then pre-settle earlier packet END - 3, then play through END - 1.
+    let f_hi = playout.Frame(
+        arrival_ns: U64_MAX - 50000000,
+        epoch: 0,
+        sequence: U64_MAX - 1,
+        time: U64_MAX,
+        start: false,
+        silence: false,
+    )
+    assert(result.unwrap(playout.admit(mut p, f_hi, numbered(3))) == Queued)
+    let f_lo = playout.Frame(
+        arrival_ns: U64_MAX - 40000000,
+        epoch: 0,
+        sequence: U64_MAX - 3,
+        time: U64_MAX - 2 * FRAME,
+        start: false,
+        silence: false,
+    )
+    assert(result.unwrap(playout.admit(mut p, f_lo, numbered(1))) == Queued)
+    let played1 = option.unwrap(playout.play(mut p, mut d, codec, U64_MAX, mut pcm)?)
+    assert(played1.sequence == U64_MAX - 3 && played1.time == U64_MAX - 2 * FRAME)
+    let played2 = option.unwrap(playout.play(mut p, mut d, codec, U64_MAX, mut pcm)?)
+    assert(
+        played2.sequence == U64_MAX - 2
+            && played2.time == U64_MAX - FRAME
+            && played2.source == Recovered,
+    )
+    let played3 = option.unwrap(playout.play(mut p, mut d, codec, U64_MAX, mut pcm)?)
+    assert(played3.sequence == U64_MAX - 1 && played3.time == U64_MAX && played3.source == Received)
+    // Now next == END and played == END: play_due returns None without overflow.
+    let edge_budget = playout.Budget(deadline_ns: U64_MAX, recovery_ns: U64_MAX)
+    assert(playout.play_due(mut p, mut d, codec, U64_MAX, edge_budget, mut pcm)? == None)
+    assert(
+        result
+            .unwrap(playout.admit(
+            mut p,
+            playout.Frame(
+                arrival_ns: U64_MAX,
+                epoch: 0,
+                sequence: U64_MAX - 1,
+                time: U64_MAX,
+                start: false,
+                silence: false,
+            ),
+            numbered(9),
+        ))
+            == Late,
+    )
+
+    // 4. play_due with time near END (last > END - frame_samples) returns None without overflow.
+    let mut p_time = queue(4)
+    let mut d2 = Script(steps: list.new())
+    assert(
+        result
+            .unwrap(playout.admit(
+            mut p_time,
+            playout.Frame(
+                arrival_ns: 0,
+                epoch: 0,
+                sequence: 0,
+                time: U64_MAX - FRAME + 1,
+                start: true,
+                silence: false,
+            ),
+            numbered(0),
+        ))
+            == Queued,
+    )
+    assert(option.is_some(playout.play(mut p_time, mut d2, codec, MIN_WAIT, mut pcm)?))
+    assert(
+        playout.play_due(mut p_time, mut d2, codec, MIN_WAIT + FRAME_NS, edge_budget, mut pcm)?
+            == None,
+    )
+
+    // 5. Multi-wrap u16 sequence (65530 -> 0 -> ...) and u32 timestamp (0xfffff000 -> 0 -> ...)
+    //    with extended counters, severe jitter, and huge clock step jumps.
+    let mut p_wrap = queue(16)
+    let mut d3 = Script(steps: list.new())
+    let mut seq_ext: u64 = 65530
+    let mut ts_ext: u64 = 0xfffff000
+    let mut last_seq_u16: u16 = 65530
+    let mut last_ts_u32: u32 = 0xfffff000
+    let mut clock_ns: u64 = 0
+    let mut plan = std.sim.world.plan(777)
+    let mut expected_next = seq_ext
+    for step in 0u64 .. 300 {
+        // Jump the wall clock massively every 50 steps to exercise step-jump safety.
+        if step > 0 && step % 50 == 0 {
+            clock_ns += 500000000000
+        } else {
+            clock_ns += FRAME_NS + std.sim.world.pick(mut plan, 15000000)
+        }
+        let wire_seq: u16 = int.truncate(65530 + step)
+        let wire_ts: u32 = int.truncate(0xfffff000 + step * FRAME)
+        let dseq: u64 = ((int.widen(wire_seq) : u64) + 65536 - int.widen(last_seq_u16)) & 0xffff
+        let dts: u64 = ((int.widen(wire_ts) : u64) + 0x100000000 - int.widen(last_ts_u32))
+            & 0xffffffff
+        let ext_s = seq_ext + dseq
+        let ext_t = ts_ext + dts
+        seq_ext = ext_s
+        ts_ext = ext_t
+        last_seq_u16 = wire_seq
+        last_ts_u32 = wire_ts
+        if step % 17 == 3 || step % 17 == 4 {
+            continue
+        }
+        let f = playout.Frame(
+            arrival_ns: clock_ns,
+            epoch: 0,
+            sequence: ext_s,
+            time: ext_t,
+            start: step % 50 == 0,
+            silence: step % 11 == 0,
+        )
+        assert(result.unwrap(playout.admit(mut p_wrap, f, numbered(step))) == Queued)
+        while let Some(pl) = playout.play(mut p_wrap, mut d3, codec, clock_ns, mut pcm)? {
+            assert(pl.sequence == expected_next)
+            assert(pl.time == 0xfffff000 + (expected_next - 65530) * FRAME)
+            expected_next += 1
+        }
+    }
+    while let Some(pl) = playout.play(mut p_wrap, mut d3, codec, clock_ns + MAX_WAIT, mut pcm)? {
+        assert(pl.sequence == expected_next)
+        expected_next += 1
+    }
+    assert(expected_next == 65530 + 300)
+    assert(playout.wait_ns(p_wrap) >= MIN_WAIT && playout.wait_ns(p_wrap) <= MAX_WAIT)
+    Ok(())
+}
+
+/// Randomized clock skew, step jumps, talkspurt resets, and pace resampling preserve endpoints,
+/// finiteness, exact sample conservation, state-on-refusal, and zero-allocation bounds.
+@test
+fn drift_estimation_and_pace_resampling_invariants() {
+    let frame_sizes: List[u64] = [2, 3, 120, 480, 960]
+    let mut plan = std.sim.world.plan(2026)
+    for fi in 0u64 .. list.len(frame_sizes) {
+        let frames = frame_sizes[fi]
+        for channels in [1u64, 2u64] {
+            let stride = channels * 4
+            let cfg = playout.Config(
+                format: playout.Format(rate: 48000, channels: channels),
+                frame_samples: frames,
+                packet_bytes: 16,
+                window: 128,
+                min_wait_ns: 0,
+                max_wait_ns: 100000000,
+            )
+            let mut p = result.unwrap(playout.new(cfg))
+            let mut twin = result.unwrap(playout.new(cfg))
+            let mut pcm: Bytes = list.new()
+            list.fill(mut pcm, frames * stride, 0)
+            for i in 0u64 .. frames {
+                for c in 0u64 .. channels {
+                    let v: f64 = 0.75 * std.float.sin(float.from_int(i * 7 + c * 3 + 1))
+                    list.set_word_le(mut pcm, i * stride + 4 * c, float.to_bits32(float.narrow(v)))
+                }
+            }
+            let max_out = frames + (frames * 12 + 99) / 100 + 2
+            let mut dst: Bytes = list.new()
+            list.fill(mut dst, max_out * stride, 0)
+            let mut short_dst: Bytes = list.new()
+            list.fill(mut short_dst, (frames - 1) * stride, 0)
+            let mut bad_pcm: Bytes = list.new()
+            list.fill(mut bad_pcm, frames * stride - 4, 0)
+            let mut seq: u64 = 0
+            let mut time: u64 = 0
+            let mut now_ns: u64 = 0
+            let pkt = b"\x01\x02\x03\x04"
+            let _ = result.unwrap(
+                bound bytes 0 {
+                    for iter in 0u64 .. 80 {
+                        // Drive wildly varying clock skew (including > +/-12% clamp) and pauses.
+                        let step_frames = 1 + std.sim.world.pick(mut plan, 60)
+                        seq += step_frames
+                        time += step_frames * frames
+                        let media_ns = step_frames * frames * 1000000000 / 48000
+                        let skew_mode = std.sim.world.pick(mut plan, 6)
+                        let dt = match skew_mode {
+                            0 => media_ns * 80 / 100,
+                            1 => media_ns * 125 / 100,
+                            2 => media_ns * 999 / 1000,
+                            3 => media_ns * 1001 / 1000,
+                            4 => media_ns + 25000000000,
+                            _ => media_ns,
+                        }
+                        now_ns += dt
+                        let f = playout.Frame(
+                            arrival_ns: now_ns,
+                            epoch: 0,
+                            sequence: seq,
+                            time: time,
+                            start: iter % 19 == 0,
+                            silence: false,
+                        )
+                        // Keep window unblocked by advancing epoch when needed.
+                        if !playout.fits(p, 0, seq) {
+                            let _ = playout.rejoin(mut p)
+                            let _ = playout.rejoin(mut twin)
+                        }
+                        if playout.fits(p, 0, seq) {
+                            let _ = result.unwrap(playout.admit(mut p, f, pkt))
+                            let _ = result.unwrap(playout.admit(mut twin, f, pkt))
+                        }
+                        let drift = playout.stats(p).drift_ppm
+                        assert(drift >= -120000 && drift <= 120000)
+                        // Refused pace calls must leave remainder untouched (verified against twin).
+                        assert(
+                            match playout.pace(mut p, bad_pcm, mut dst, 120000) {
+                                Error(PacketSize) => true,
+                                _ => false,
+                            },
+                        )
+                        if drift > 0 && frames > 2 {
+                            assert(
+                                match playout.pace(mut p, pcm, mut short_dst, 120000) {
+                                    Error(PacketSize) => true,
+                                    _ => false,
+                                },
+                            )
+                        }
+                        let limit = match std.sim.world.pick(mut plan, 5) {
+                            0 => 0u64,
+                            1 => 500u64,
+                            2 => 50000u64,
+                            3 => 120000u64,
+                            _ => U64_MAX,
+                        }
+                        let n1 = result.unwrap(playout.pace(mut p, pcm, mut dst, limit))
+                        let n2 = result.unwrap(playout.pace(mut twin, pcm, mut dst, limit))
+                        assert(n1 == n2)
+                        assert(n1 >= 2 && n1 <= max_out)
+                        // Endpoints preserved on every channel, and every sample finite.
+                        assert(list.slice(dst, 0, stride) == list.slice(pcm, 0, stride))
+                        assert(
+                            list.slice(dst, (n1 - 1) * stride, n1 * stride)
+                                == list.slice(pcm, (frames - 1) * stride, frames * stride),
+                        )
+                        for s in 0u64 .. n1 * channels {
+                            let v = float.widen(float.from_bits32(list.word_le(dst, s * 4)))
+                            assert(!float.is_nan(v) && !float.is_infinite(v))
+                        }
+                    }
+                },
+            )
+        }
+    }
+    // Single-sample frame_samples=1 must be rejected by pace with PacketSize.
+    let mut p1 = result
+        .unwrap(playout
+        .new(playout.Config(
+        format: playout.Format(rate: 48000, channels: 1),
+        frame_samples: 1,
+        packet_bytes: 8,
+        window: 4,
+        min_wait_ns: 0,
+        max_wait_ns: 0,
+    )))
+    let mut b4: Bytes = b"\x00\x00\x00\x00"
+    let mut out8: Bytes = b"\x00\x00\x00\x00\x00\x00\x00\x00"
+    assert(
+        match playout.pace(mut p1, b4, mut out8, 1000) {
+            Error(PacketSize) => true,
+            _ => false,
+        },
+    )
+    // High sample rates (where samples * 1e9 overflows u64) must still compute exact drift
+    // and jitter without saturating into bogus +/-120,000 ppm skew.
+    for hi_rate in [2000000000u64, 10000000000u64, 1000000000000u64] {
+        let mut ph = result
+            .unwrap(playout
+            .new(playout.Config(
+            format: playout.Format(rate: hi_rate, channels: 1),
+            frame_samples: 100,
+            packet_bytes: 8,
+            window: 8,
+            min_wait_ns: 10000000,
+            max_wait_ns: 100000000,
+        )))
+        assert(
+            result
+                .unwrap(playout.admit(
+                mut ph,
+                playout.Frame(
+                    arrival_ns: 0,
+                    epoch: 0,
+                    sequence: 0,
+                    time: 0,
+                    start: true,
+                    silence: false,
+                ),
+                b"\x01",
+            ))
+                == Queued,
+        )
+        // Exact 1.000s media elapsed in exact 1.000s wall time => zero drift and zero jitter!
+        assert(
+            result
+                .unwrap(playout.admit(
+                mut ph,
+                playout.Frame(
+                    arrival_ns: 1000000000,
+                    epoch: 0,
+                    sequence: 1,
+                    time: hi_rate,
+                    start: false,
+                    silence: false,
+                ),
+                b"\x02",
+            ))
+                == Queued,
+        )
+        assert(playout.stats(ph).drift_ppm == 0)
+        assert(playout.wait_ns(ph) == 10000000)
+        // Exact 1.500s fractional media elapsed in exact 1.500s wall time => zero drift & zero jitter!
+        assert(
+            result
+                .unwrap(playout.admit(
+                mut ph,
+                playout.Frame(
+                    arrival_ns: 2500000000,
+                    epoch: 0,
+                    sequence: 2,
+                    time: hi_rate * 2 + hi_rate / 2,
+                    start: false,
+                    silence: false,
+                ),
+                b"\x03",
+            ))
+                == Queued,
+        )
+        assert(playout.stats(ph).drift_ppm == 0)
+        assert(playout.wait_ns(ph) == 10000000)
+        // Giant 100-second gap must be ignored (> 10s cap), never saturated to <= 10s!
+        assert(
+            result
+                .unwrap(playout.admit(
+                mut ph,
+                playout.Frame(
+                    arrival_ns: 3500000000,
+                    epoch: 0,
+                    sequence: 3,
+                    time: hi_rate * 103,
+                    start: false,
+                    silence: false,
+                ),
+                b"\x04",
+            ))
+                == Queued,
+        )
+        assert(playout.stats(ph).drift_ppm == 0)
+    }
+    // Extreme U64_MAX sample rate exercises the right-shift remainder path without overflow or div0.
+    let mut p_max_rate = result
+        .unwrap(playout
+        .new(playout.Config(
+        format: playout.Format(rate: U64_MAX, channels: 1),
+        frame_samples: 100,
+        packet_bytes: 8,
+        window: 4,
+        min_wait_ns: 0,
+        max_wait_ns: 100000000,
+    )))
+    assert(
+        result
+            .unwrap(playout.admit(
+            mut p_max_rate,
+            playout.Frame(
+                arrival_ns: 0,
+                epoch: 0,
+                sequence: 0,
+                time: 0,
+                start: true,
+                silence: false,
+            ),
+            b"\x01",
+        ))
+            == Queued,
+    )
+    assert(
+        result
+            .unwrap(playout.admit(
+            mut p_max_rate,
+            playout.Frame(
+                arrival_ns: 1000000000,
+                epoch: 0,
+                sequence: 1,
+                time: U64_MAX,
+                start: false,
+                silence: false,
+            ),
+            b"\x02",
+        ))
+            == Queued,
+    )
+    assert(playout.stats(p_max_rate).drift_ppm == 0)
+}

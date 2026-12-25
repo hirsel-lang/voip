@@ -92,6 +92,8 @@ const TAG_ROOM: u64 = 16
 
 const MIN_PACKET_BYTES: u64 = RTP_HEADER_BYTES + TAG_ROOM + 1
 
+const MAX_US: u64 = 0xffffffffffffffff / 1000
+
 fn channels(stream: Stream) -> u64 noalloc {
     match stream.channels {
         Mono => 1,
@@ -104,8 +106,11 @@ pub fn pcm_bytes(stream: Stream) -> u64 {
     int.saturating_mul(stream.frame_samples, 4 * channels(stream))
 }
 
-fn nanos(us: u64) -> u64 noalloc {
-    int.saturating_mul(us, 1000)
+fn nanos(us: u64) -> Result[u64, Error] noalloc {
+    if us > MAX_US {
+        return Error(Clock)
+    }
+    Ok(us * 1000)
 }
 
 fn validate(stream: Stream) -> Result[(), Error] {
@@ -216,6 +221,8 @@ pub fn receiver(
 ) -> Result[Receiver, Error] {
     validate(stream)?
     if config.window > srtp.REPLAY_WIDTH
+        || config.min_wait_us > config.max_wait_us
+        || config.max_wait_us > MAX_US
         || config.dred_frames < 0
         || config.dred_frames > opus.DRED_MAX_DURATION_FRAMES {
         return Error(Config)
@@ -238,8 +245,8 @@ pub fn receiver(
         frame_samples: stream.frame_samples,
         packet_bytes: stream.packet_bytes - RTP_HEADER_BYTES,
         window: config.window,
-        min_wait_ns: nanos(config.min_wait_us),
-        max_wait_ns: nanos(config.max_wait_us),
+        min_wait_ns: config.min_wait_us * 1000,
+        max_wait_ns: config.max_wait_us * 1000,
     ))
         ?=> refused
     Ok(Receiver(
@@ -271,8 +278,9 @@ pub fn wait_us(rx: Receiver) -> u64 {
 /// Admit one protected datagram. `Drain` and `Window` leave the SRTP replay window untouched.
 /// Drain available frames with `play` before retrying. Time is caller-supplied and monotonic.
 pub fn receive(mut rx: Receiver, take datagram: Bytes, now_us: u64) -> Result[(), Error] {
+    let now_ns = nanos(now_us)?
     let last = playout.now_ns(rx.playout)
-    if nanos(now_us) < last {
+    if now_ns < last {
         return Error(Clock)
     }
     if playout.ready(rx.playout, last) {
@@ -306,7 +314,7 @@ pub fn receive(mut rx: Receiver, take datagram: Bytes, now_us: u64) -> Result[()
         return Error(FrameSize)
     }
     let frame = playout.Frame(
-        arrival_ns: nanos(now_us),
+        arrival_ns: now_ns,
         epoch: 0,
         sequence: opened.index,
         time: (int.widen(rx.stream.first_timestamp) : u64) + samples,
@@ -338,19 +346,44 @@ pub fn codec(d: Decoding) -> playout.Codec[Decoding, opus.Error] noalloc {
     )
 }
 
+fn expected_pcm_bytes(d: Decoding) -> u64 {
+    d.frame_samples * 4 * opus.decoder_channels(d.decoder)
+}
+
+fn matches_duration(packet: View[Bytes], frame_samples: u64) -> bool {
+    match media_bits.opus.parse(packet) {
+        Ok(framing) => framing.samples_per_frame * framing.frames == frame_samples,
+        Error(_) => false,
+    }
+}
+
 fn decode_packet(
     mut d: Decoding,
     packet: View[Bytes],
     mut pcm: Bytes,
 ) -> Result[playout.Decoded, opus.Error] {
+    if list.len(pcm) != expected_pcm_bytes(d) {
+        return Error(BufferTooSmall)
+    }
+    // Reject framing or duration mismatches before the packet can advance decoder history.
+    if !matches_duration(packet, d.frame_samples) {
+        return Ok(Damaged)
+    }
     match opus.decode_view_f32(mut d.decoder, Some(packet), mut pcm) {
-        Ok(_) => Ok(Whole),
+        Ok(n) => if n == d.frame_samples {
+            Ok(Whole)
+        } else {
+            Ok(Damaged)
+        },
         Error(InvalidPacket) => Ok(Damaged),
         Error(e) => Error(e),
     }
 }
 
 fn conceal_frame(mut d: Decoding, mut pcm: Bytes) -> Result[(), opus.Error] {
+    if list.len(pcm) != expected_pcm_bytes(d) {
+        return Error(BufferTooSmall)
+    }
     let _ = opus.decode_view_f32(mut d.decoder, None, mut pcm)?
     Ok(())
 }
@@ -365,8 +398,11 @@ fn recover_frame(
     offset: u64,
     mut pcm: Bytes,
 ) -> Result[playout.Recovery, opus.Error] {
+    if list.len(pcm) != expected_pcm_bytes(d) {
+        return Error(BufferTooSmall)
+    }
     if let Some(mut redundancy) = d.dred {
-        if offset <= redundancy.samples {
+        if offset >= d.frame_samples && offset <= redundancy.samples {
             if let Ok(
                 span,
             ) = opus.dred_parse(
@@ -376,15 +412,25 @@ fn recover_frame(
                 redundancy.samples,
             ) {
                 if offset <= span.available && offset - d.frame_samples >= span.end {
-                    let _ = opus.decode_dred_f32(mut d.decoder, redundancy.parsed, offset, mut pcm)?
-                    return Ok(Recovered)
+                    match opus.decode_dred_f32(mut d.decoder, redundancy.parsed, offset, mut pcm) {
+                        Ok(n) => if n == d.frame_samples {
+                            return Ok(Recovered)
+                        },
+                        Error(InvalidPacket) => {},
+                        Error(e) => return Error(e),
+                    }
                 }
             }
         }
     }
-    if d.fec && offset == d.frame_samples {
-        let _ = opus.decode_fec_f32(mut d.decoder, packet, mut pcm)?
-        return Ok(Attempted)
+    if d.fec && offset == d.frame_samples && matches_duration(packet, d.frame_samples) {
+        match opus.decode_fec_f32(mut d.decoder, packet, mut pcm) {
+            Ok(n) => if n == d.frame_samples {
+                return Ok(Attempted)
+            },
+            Error(InvalidPacket) => return Ok(Unavailable),
+            Error(e) => return Error(e),
+        }
     }
     Ok(Unavailable)
 }
@@ -392,8 +438,9 @@ fn recover_frame(
 /// Write at most one frame into a caller-owned PCM buffer. Call again until `None`
 /// to drain the current batch. A quiet stream must still be polled to release holes.
 pub fn play(mut rx: Receiver, now_us: u64, mut pcm: Bytes) -> Result[Option[AudioFrame], Error] {
+    let now_ns = nanos(now_us)?
     let functions = codec(rx.decoding)
-    let played = playout.play(mut rx.playout, mut rx.decoding, functions, nanos(now_us), mut pcm)
+    let played = playout.play(mut rx.playout, mut rx.decoding, functions, now_ns, mut pcm)
         ?=> |take e| match take e {
             Clock => Clock,
             FrameSize => FrameSize,
