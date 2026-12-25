@@ -51,7 +51,7 @@ jobs:
       allow: '{".":"Foreign"}'
       setup: sudo apt-get install -y libpipewire-0.3-0t64
       checks: |-
-        hirsel build bench --release --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o playout-bench
+        hirsel build bench --release --frozen --package-store "$RUNNER_TEMP/hirsel-packages" --approve sha256:c6a862adcb0c719aeefdc74dc86b36862b17987a272c4d172b2fc3b3f3fd0c88 -o playout-bench
         hirsel pack playout --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o playout.hpkg
         hirsel pack opus_playout --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o opus_playout.hpkg
         hirsel pack . --frozen --package-store "$RUNNER_TEMP/hirsel-packages" -o voip.hpkg
