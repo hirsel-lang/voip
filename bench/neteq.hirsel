@@ -17,15 +17,32 @@ fn zeros(n: u64) -> Bytes {
     take b
 }
 
+const FIXTURE_SHA256: String = "6f4061c17d9037d284cb5eaec9697d2fb28ce179658fc32ac19bfeca25489f8b"
+
 fn fixture(input: Stdin) -> Bytes waits {
-    let mut pcm: Bytes = list.with_capacity(LOOP * 2)
-    while list.len(pcm) < LOOP * 2 {
-        let n = result.unwrap(stdin.read(input, mut pcm, Never))
+    let mut raw: Bytes = list.with_capacity(LOOP * 2)
+    let mut hasher = std.sha256.start()
+    let mut buf: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut buf)
+        let n = result.unwrap(stdin.read(input, mut buf, Never))
         if n == 0 {
-            fail("short testfile32kHz.pcm")
+            break
+        }
+        std.sha256.add(mut hasher, buf, 0, n)
+        if list.len(raw) < LOOP * 2 {
+            let need = std.order.min(LOOP * 2 - list.len(raw), n)
+            list.append(mut raw, list.slice(buf, 0, need))
         }
     }
-    take pcm
+    if list.len(raw) < LOOP * 2 {
+        fail("short testfile32kHz.pcm")
+    }
+    let digest = std.sha256.hex_of(std.sha256.finish(hasher))
+    if digest != FIXTURE_SHA256 {
+        fail("testfile32kHz.pcm sha256 mismatch")
+    }
+    take raw
 }
 
 fn l16(source: Bytes, seq: u64, mut packet: Bytes) {
@@ -180,10 +197,98 @@ fn neteq(clk: Clock, out: Stdout, source: Bytes, runtime_ms: u64, mode: String) 
     assert(stress || bursts || ppm || (stats.missing == 0 && starved == 0))
     assert(!bursts || (dropped > 0 && stats.missing > 0))
     assert(!ppm || stats.drift_ppm == -100)
+    if mode == "0_Pl_0_Drift" || mode == "10_Pl_10_Drift" {
+        let first = if stress {
+            66u64
+        } else {
+            60u64
+        }
+        let second = if stress {
+            54u64
+        } else {
+            60u64
+        }
+        let switch = (runtime_ms / 2 - 10) / first + 2
+        let expected_packets = switch + 1 + (runtime_ms - 10 - first * switch) / second
+        let mut expected_drops = 0u64
+        if stress {
+            for i in 0u64 .. expected_packets {
+                if (i % 65536) % 10 == 1 {
+                    expected_drops += 1
+                }
+            }
+        }
+        assert(seq == expected_packets)
+        assert(dropped == expected_drops)
+        assert(
+            flipped_at
+                == (
+                    if stress {
+                        switch
+                    } else {
+                        0u64
+                    }
+                ),
+        )
+    }
     result
         .unwrap(stdout.write(
-        out, "ms=\(runtime_ms) pulls=\(runtime_ms / 10) packets=\(seq) drops=\(dropped) flipped_at=\(flipped_at) played=\(played) concealed=\(stats.missing) starved_samples=\(starved) ppm=\(stats.drift_ppm) elapsed_ns=\(elapsed) checksum=\(checksum)\n",
+        out, "mode=\(mode) ms=\(runtime_ms) pulls=\(runtime_ms / 10) packets=\(seq) drops=\(dropped) flipped_at=\(flipped_at) played=\(played) concealed=\(stats.missing) starved_samples=\(starved) ppm=\(stats.drift_ppm) elapsed_ns=\(elapsed) checksum=\(checksum)\n",
     ))
+}
+
+fn run_voice_matrix(
+    tasks: Tasks,
+    loan: Cores,
+    f: Foreign[opus.Opus],
+    contained: Foreign[standard.Opus],
+    clk: Clock,
+    out: Stdout,
+    source: Bytes,
+    expected_lookahead: Option[u64],
+) -> Option[u64] waits {
+    let mut expected = expected_lookahead
+    let modes = ["plain", "fec", "neural", "dred"]
+    let speakers_list = [1u64, 6u64]
+    for speakers in speakers_list {
+        for mode in modes {
+            let (la, _) = voice(tasks, loan, f, contained, clk, out, source, mode, speakers)
+            match expected {
+                Some(prev) => assert(prev == la),
+                None => {
+                    expected = Some(la)
+                },
+            }
+        }
+    }
+    expected
+}
+
+fn run_compare_matrix(
+    tasks: Tasks,
+    loan: Cores,
+    f: Foreign[opus.Opus],
+    contained: Foreign[standard.Opus],
+    clk: Clock,
+    out: Stdout,
+    source: Bytes,
+    expected_lookahead: Option[u64],
+) -> Option[u64] waits {
+    let mut expected = expected_lookahead
+    let (la1, sha_cp) = voice(tasks, loan, f, contained, clk, out, source, "contained-plain", 6)
+    let (la2, sha_np) = voice(tasks, loan, f, contained, clk, out, source, "native-plain", 6)
+    let (la3, sha_nf) = voice(tasks, loan, f, contained, clk, out, source, "native-fec", 6)
+    let (la4, sha_cf) = voice(tasks, loan, f, contained, clk, out, source, "contained-fec", 6)
+    assert(la1 == la2 && la2 == la3 && la3 == la4)
+    assert(sha_cp == sha_np)
+    assert(sha_nf == sha_cf)
+    match expected {
+        Some(prev) => assert(prev == la1),
+        None => {
+            expected = Some(la1)
+        },
+    }
+    expected
 }
 
 pub fn main(
@@ -196,7 +301,9 @@ pub fn main(
     f: Foreign[opus.Opus],
     contained: Foreign[standard.Opus],
 ) -> Result[(), Exit] waits {
-    let mode = option.unwrap(args.get(argv, 0))
+    let Some(mode) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
     let source = fixture(input)
     if mode == "0_Pl_0_Drift" || mode == "10_Pl_10_Drift" || mode == "ppm" || mode == "bursts" {
         let duration = match args.get(argv, 1) {
@@ -215,7 +322,29 @@ pub fn main(
             Some("6") => 6u64,
             _ => return Error(Exit(status: 2)),
         }
-        voice(tasks, loan, f, contained, clk, out, input, source, mode, speakers)
+        let _ = voice(tasks, loan, f, contained, clk, out, source, mode, speakers)
+    } else if mode == "voice" {
+        if args.get(argv, 1) != None {
+            return Error(Exit(status: 2))
+        }
+        let _ = run_voice_matrix(tasks, loan, f, contained, clk, out, source, None)
+    } else if mode == "compare" {
+        if args.get(argv, 1) != None {
+            return Error(Exit(status: 2))
+        }
+        let _ = run_compare_matrix(tasks, loan, f, contained, clk, out, source, None)
+    } else if mode == "all" {
+        if args.get(argv, 1) != None {
+            return Error(Exit(status: 2))
+        }
+        neteq(clk, out, source, 100000u64, "0_Pl_0_Drift")
+        neteq(clk, out, source, 100000u64, "10_Pl_10_Drift")
+        neteq(clk, out, source, 10000000u64, "0_Pl_0_Drift")
+        neteq(clk, out, source, 10000000u64, "10_Pl_10_Drift")
+        neteq(clk, out, source, 100000u64, "ppm")
+        neteq(clk, out, source, 100000u64, "bursts")
+        let la = run_voice_matrix(tasks, loan, f, contained, clk, out, source, None)
+        let _ = run_compare_matrix(tasks, loan, f, contained, clk, out, source, la)
     } else {
         return Error(Exit(status: 2))
     }

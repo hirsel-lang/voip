@@ -1,21 +1,21 @@
 # Playout workloads
 
-Run on Linux with Python 3 and Hirsel on PATH, or set `HIRSEL` to the compiler.
-Use a quiet host for deadlines. From the repository root, set `PCM` to the
-local copy of WebRTC's `audio_coding/testfile32kHz.pcm`. The runner checks
-the whole file before building a release executable. A missing file, wrong
-digest, empty run or mismatched schedule fails the command.
+Run with Hirsel on PATH. Use a quiet host for deadlines. From the repository
+root, set `PCM` to the local copy of WebRTC's `audio_coding/testfile32kHz.pcm`.
+The benchmark checks the whole fixture SHA-256 on stdin before running. A
+missing file, wrong digest, empty run or mismatched schedule fails the command.
 
 ```sh
 PCM=/path/to/testfile32kHz.pcm
-python3 bench/run.py "$PCM" 0_Pl_0_Drift quick
-python3 bench/run.py "$PCM" 10_Pl_10_Drift full
-python3 bench/run.py "$PCM" ppm quick
-python3 bench/run.py "$PCM" bursts quick
-python3 bench/run.py "$PCM" dred 6
-python3 bench/run.py "$PCM" voice
-python3 bench/run.py "$PCM" compare
-python3 bench/run.py "$PCM" all
+hirsel build bench --release --locked -o /tmp/playout-bench
+/tmp/playout-bench 0_Pl_0_Drift quick < "$PCM"
+/tmp/playout-bench 10_Pl_10_Drift full < "$PCM"
+/tmp/playout-bench ppm quick < "$PCM"
+/tmp/playout-bench bursts quick < "$PCM"
+/tmp/playout-bench dred 6 < "$PCM"
+/tmp/playout-bench voice < "$PCM"
+/tmp/playout-bench compare < "$PCM"
+/tmp/playout-bench all < "$PCM"
 ```
 
 The [source fixture](https://storage.googleapis.com/chromium-webrtc-resources/7e391aede4d688dea3d4f07651672e961ceec466)
@@ -86,7 +86,7 @@ listening and physical device latency require separate measurements.
 
 `compare` runs six speakers in four arms, pairing `contained-plain` with
 `native-plain` and `native-fec` with `contained-fec`. Each arm can also run
-individually, for example `python3 bench/run.py "$PCM" native-fec 6`.
+individually, for example `/tmp/playout-bench native-fec 6 < "$PCM"`.
 The 32 kHz NetEq schedules remain separate. This comparison uses the 48 kHz
 voice workload above with the same fixture, 32 kbit/s slots and 80 ms delay.
 

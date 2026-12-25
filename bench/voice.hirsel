@@ -290,12 +290,6 @@ fn mix_stream(
     (take mix, underruns, missed, slowest)
 }
 
-fn boundary(input: Stdin, out: Stdout, label: String) waits {
-    result.unwrap(stdout.write_line(out, label))
-    let mut ack: Bytes = list.with_capacity(1)
-    assert(result.unwrap(stdin.read(input, mut ack, Never)) == 1)
-}
-
 fn voice(
     tasks: Tasks,
     loan: Cores,
@@ -303,23 +297,28 @@ fn voice(
     contained: Foreign[standard.Opus],
     clk: Clock,
     out: Stdout,
-    input: Stdin,
     source: Bytes,
     mode: String,
     speakers: u64,
-) waits {
+) -> (u64, String) waits {
     let events = arrivals(speakers)
     let mut talkers: List[Talker] = list.new()
     let mut payload = 0u64
     let mut redundant = 0u64
+    let mut wire_hash = std.sha256.start()
     for s in 0u64 .. speakers {
         let t = prepare(f, contained, source, s, mode)
         if paired(mode) {
-            result.unwrap(stdout.write_bytes(out, t.wire))
+            std.sha256.add(mut wire_hash, t.wire, 0, list.len(t.wire))
         }
         payload += t.payload
         redundant += t.redundant
         list.push(mut talkers, take t)
+    }
+    let wire_sha = if paired(mode) {
+        std.sha256.hex_of(std.sha256.finish(wire_hash))
+    } else {
+        string.new()
     }
     let lookahead = talkers[0].lookahead
     let mut pcm = zeros(VOICE * 4)
@@ -341,7 +340,6 @@ fn voice(
     for k in 0u64 .. BLOCKS {
         list.push(mut buffers, zeros(VOICE * speakers * 4))
     }
-    boundary(input, out, "start")
     let start = host.mono_ns(clk) + 10 * MS
     let mixer = task.spawn_unit_on(
         tasks,
@@ -404,7 +402,6 @@ fn voice(
         }
     }
     let (take mix, underruns, render_misses, max_render) = result.unwrap(task.join(take mixer))
-    boundary(input, out, "end")
     let mut late = 0u64
     let mut reordered = 0u64
     let mut skipped = 0u64
@@ -418,12 +415,17 @@ fn voice(
     list.sort_ordered(mut decode)
     list.sort_ordered(mut work)
     assert(underruns < BLOCKS)
+    assert(mode != "dred" || recovered > 0)
+    if comparing {
+        assert(concealed > 0)
+        assert((attempted > 0) == string.ends_with(mode, "-fec"))
+    }
     let score = snr(source, mix, speakers, lookahead)
     let mut row = string.from(
-        "blocks=\(BLOCKS) speakers=\(speakers) wire_bytes=\(BLOCKS * SLOT * speakers) payload_bytes=\(payload) lookahead=\(lookahead) delay_ns=\(START + PERIOD)",
+        "mode=\(mode) blocks=\(BLOCKS) speakers=\(speakers) wire_bytes=\(BLOCKS * SLOT * speakers) payload_bytes=\(payload) lookahead=\(lookahead) delay_ns=\(START + PERIOD)",
     )
     if comparing {
-        string.push(mut row, " decode_funded_bytes=0")
+        string.push(mut row, " decode_funded_bytes=0 wire_sha256=\(wire_sha)")
     }
     string.push(
         mut row, " delivered=\(next) late=\(late) reordered=\(reordered) max_lag_ns=\(arrival_lag) dred_packets=\(redundant)",
@@ -438,4 +440,5 @@ fn voice(
         mut row, " block_p50_ns=\(work[124]) block_p95_ns=\(work[237]) block_p99_ns=\(work[247]) block_max_ns=\(work[249]) snr_mdb=\(score)\n",
     )
     result.unwrap(stdout.write(out, row))
+    (lookahead, take wire_sha)
 }
