@@ -480,6 +480,19 @@ fn drift_changes_sign_without_cutting_the_final_sample() {
         total += n
     }
     assert(total == 250 * FRAME)
+    // A straight line stays straight at the new rate.
+    for i in 0u64 .. FRAME {
+        list.set_word_le(mut pcm, i * 4, float.to_bits32(float.from_int(i)))
+    }
+    let mut n = FRAME
+    while n == FRAME {
+        n = result.unwrap(playout.pace(mut p, pcm, mut dst, 1000))
+    }
+    let pitch: f64 = float.from_int(FRAME - 1) / float.from_int(n - 1)
+    for i in 0u64 .. n {
+        let got = float.widen(float.from_bits32(list.word_le(dst, i * 4)))
+        assert(float.lt(float.abs(got - pitch * float.from_int(i)), 0.001))
+    }
 }
 
 const U64_MAX: u64 = 0xffffffffffffffff
