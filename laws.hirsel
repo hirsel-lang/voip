@@ -175,7 +175,7 @@ fn stereo_tones_cross_rtp_and_srtp_rollover(f: Foreign[opus.Opus]) -> Result[(),
         assert(
             match frame.source {
                 Received => true,
-                _ => false
+                voip.Silence | voip.Dred | voip.FecOrPlc | voip.Concealed => false
             },
         )
         if i >= 4 {
@@ -225,7 +225,7 @@ fn burst_loss_and_reorder_use_dred_before_plc(f: Foreign[opus.Opus]) -> Result[(
         assert(
             match (a.source, b.source) {
                 (Dred, Concealed) => true,
-                _ => false
+                (voip.Received | voip.Silence | voip.Dred | voip.FecOrPlc | voip.Concealed, voip.Received | voip.Silence | voip.Dred | voip.FecOrPlc | voip.Concealed) => false
             },
         )
         let input = signal(i, 0.0, 0.0, true)
@@ -245,7 +245,7 @@ fn burst_loss_and_reorder_use_dred_before_plc(f: Foreign[opus.Opus]) -> Result[(
         assert(
             match frame.source {
                 Received => true,
-                _ => false
+                voip.Silence | voip.Dred | voip.FecOrPlc | voip.Concealed => false
             },
         )
     }
@@ -280,7 +280,7 @@ fn fec_recovers_the_missing_tone_not_its_neighbors(
     assert(
         match recovered.source {
             FecOrPlc => true,
-            _ => false
+            voip.Received | voip.Silence | voip.Dred | voip.Concealed => false
         },
     )
     let restored = power(pcm, 0, 1, 660.0)
@@ -366,7 +366,7 @@ fn tampering_cannot_poison_replay_or_playout(f: Foreign[opus.Opus]) -> Result[()
     assert(
         match voip.receive(mut rx, take tampered, 0) {
             Error(Srtp(Discarded(Tampered))) => true,
-            _ => false
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(srtp.Discarded(srtp.Malformed | srtp.Replayed | srtp.TooOld | srtp.Tampered) | srtp.Reused | srtp.Exhausted | srtp.Streams | srtp.Retired | srtp.Short | srtp.Direction | srtp.Schedule(..) | srtp.Capacity(..)) | voip.Framing(..) | voip.Capacity(..)) => false
         },
     )
     let mut header = copy_packet(p)
@@ -374,7 +374,7 @@ fn tampering_cannot_poison_replay_or_playout(f: Foreign[opus.Opus]) -> Result[()
     assert(
         match voip.receive(mut rx, take header, 0) {
             Error(Srtp(Discarded(Tampered))) => true,
-            _ => false
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(srtp.Discarded(srtp.Malformed | srtp.Replayed | srtp.TooOld | srtp.Tampered) | srtp.Reused | srtp.Exhausted | srtp.Streams | srtp.Retired | srtp.Short | srtp.Direction | srtp.Schedule(..) | srtp.Capacity(..)) | voip.Framing(..) | voip.Capacity(..)) => false
         },
     )
     assert(voip.play(mut rx, 0, mut pcm)? == None)
@@ -383,13 +383,13 @@ fn tampering_cannot_poison_replay_or_playout(f: Foreign[opus.Opus]) -> Result[()
     assert(
         match a.source {
             Received => true,
-            _ => false
+            voip.Silence | voip.Dred | voip.FecOrPlc | voip.Concealed => false
         },
     )
     assert(
         match voip.receive(mut rx, take p, 1) {
             Error(Srtp(Discarded(Replayed))) => true,
-            _ => false
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(srtp.Discarded(srtp.Malformed | srtp.Replayed | srtp.TooOld | srtp.Tampered) | srtp.Reused | srtp.Exhausted | srtp.Streams | srtp.Retired | srtp.Short | srtp.Direction | srtp.Schedule(..) | srtp.Capacity(..)) | voip.Framing(..) | voip.Capacity(..)) => false
         },
     )
     let p2 = voip.send(mut tx, signal(1, 440.0, 0.0, false), false)?
@@ -417,7 +417,7 @@ fn bounded_window_and_undrained_batch_refuse_without_consuming(
     assert(
         match voip.receive(mut rx, take oversize, 0) {
             Error(PacketSize) => true,
-            _ => false
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false
         },
     )
     voip.receive(mut rx, copy_packet(packets[0]), 0)?
@@ -425,14 +425,14 @@ fn bounded_window_and_undrained_batch_refuse_without_consuming(
     assert(
         match voip.receive(mut rx, copy_packet(packets[5]), WAIT) {
             Error(Window) => true,
-            _ => false
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false
         },
     )
     voip.receive(mut rx, copy_packet(packets[1]), WAIT)?
     assert(
         match voip.receive(mut rx, copy_packet(packets[2]), WAIT) {
             Error(Drain) => true,
-            _ => false
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false
         },
     )
     let _ = next(mut rx, WAIT, mut pcm, 1)
@@ -442,7 +442,7 @@ fn bounded_window_and_undrained_batch_refuse_without_consuming(
         assert(
             match frame.source {
                 Received => true,
-                _ => false
+                voip.Silence | voip.Dred | voip.FecOrPlc | voip.Concealed => false
             },
         )
     }
@@ -457,7 +457,7 @@ fn bounded_window_and_undrained_batch_refuse_without_consuming(
                 assert(
                     match frame.source {
                         Received => true,
-                        _ => false,
+                        voip.Silence | voip.Dred | voip.FecOrPlc | voip.Concealed => false,
                     },
                 )
             }
@@ -547,7 +547,7 @@ fn drain(
         assert(now <= ahead[k] + MAX_WAIT + TICK)
         let received = match frame.source {
             Received => true,
-            _ => false
+            voip.Silence | voip.Dred | voip.FecOrPlc | voip.Concealed => false
         }
         if received {
             assert(times[k] <= now)
@@ -810,13 +810,13 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
         assert(
             match voip.sender(f, bs, good_enc, session(true)) {
                 Error(Config) => true,
-                _ => false,
+                Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
             },
         )
         assert(
             match voip.receiver(f, bs, good_play, session(false)) {
                 Error(Config) => true,
-                _ => false,
+                Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
             },
         )
     }
@@ -886,7 +886,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
         assert(
             match voip.receiver(f, base, bp, session(false)) {
                 Error(Config) => true,
-                _ => false,
+                Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
             },
         )
     }
@@ -905,7 +905,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
             session(false),
         ) {
             Error(Opus(_)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
@@ -923,7 +923,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
             session(false),
         ) {
             Error(Opus(_)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
@@ -934,7 +934,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
             session(true),
         ) {
             Error(Opus(BadArg)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
@@ -945,7 +945,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
             session(true),
         ) {
             Error(Opus(BadArg)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
@@ -956,7 +956,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
             session(true),
         ) {
             Error(Opus(BadArg)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
@@ -967,7 +967,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
             session(true),
         ) {
             Error(Opus(BadArg)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
@@ -978,7 +978,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
             session(true),
         ) {
             Error(Opus(BadArg)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
@@ -994,7 +994,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
             session(true),
         ) {
             Error(Opus(BadArg)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
 
@@ -1015,7 +1015,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
     assert(
         match voip.send(mut tx_tiny, short_pcm, true) {
             Error(FrameSize) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     let tiny_pkt = voip.send(mut tx_tiny, signal(0, 440.0, 0.0, false), true)?
@@ -1036,7 +1036,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
         match two_res {
             Ok(pkt) => list.len(pkt) <= two_byte_s.packet_bytes,
             Error(Opus(BufferTooSmall)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     let exhaust_s = voip.Stream(
@@ -1055,7 +1055,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
     assert(
         match voip.send(mut tx_end, signal(1, 440.0, 0.0, false), false) {
             Error(Srtp(Exhausted)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(srtp.Discarded(..) | srtp.Reused | srtp.Exhausted | srtp.Streams | srtp.Retired | srtp.Short | srtp.Direction | srtp.Schedule(..) | srtp.Capacity(..)) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
 
@@ -1103,31 +1103,31 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
     assert(
         match voip.receive(mut rx, copy_packet(p0), MAX_US + 1) {
             Error(Clock) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
         match voip.receive(mut rx, copy_packet(p0), U64_MAX) {
             Error(Clock) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
         match voip.play(mut rx, MAX_US + 1, mut pcm) {
             Error(Clock) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
         match voip.play(mut rx, U64_MAX, mut pcm) {
             Error(Clock) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
         match voip.play(mut rx, 1000, mut short_pcm) {
             Error(FrameSize) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     // Receiver MUST remain completely unpoisoned and decode p0 and p1 cleanly!
@@ -1135,13 +1135,13 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
     assert(
         match voip.receive(mut rx, copy_packet(p1), 999) {
             Error(Clock) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     assert(
         match voip.play(mut rx, 999, mut pcm) {
             Error(Clock) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     fill_nan_sentinel(mut pcm, SAMPLES)
@@ -1170,7 +1170,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
     assert(
         match voip.receive(mut auth_rx, take w_bad_ts, 20000) {
             Error(WrongTimestamp) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     // Seq 2: empty Opus payload -> Framing(Truncated).
@@ -1178,7 +1178,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
     assert(
         match voip.receive(mut auth_rx, take w_empty, 40000) {
             Error(Framing(Truncated)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(media_bits.opus.Truncated | media_bits.opus.InvalidFraming) | voip.Capacity(..)) => false,
         },
     )
     // Seq 3: invalid code-3 framing (0 frames) -> Framing(InvalidFraming).
@@ -1186,7 +1186,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
     assert(
         match voip.receive(mut auth_rx, take w_bad_frame, 60000) {
             Error(Framing(InvalidFraming)) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(media_bits.opus.Truncated | media_bits.opus.InvalidFraming) | voip.Capacity(..)) => false,
         },
     )
     // Seq 4: wrong Opus duration (10ms in 20ms stream) -> FrameSize.
@@ -1194,7 +1194,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
     assert(
         match voip.receive(mut auth_rx, take w_10ms, 80000) {
             Error(FrameSize) => true,
-            _ => false,
+            Ok(..) | Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(..) | voip.Framing(..) | voip.Capacity(..)) => false,
         },
     )
     // Seq 5 (skip) -> Seq 6: valid-framing 20ms Opus TOC with corrupt 0xFF payload bytes,
@@ -1245,25 +1245,25 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
     assert(
         match capture.open(audio, bad_cap_s, 960, true) {
             Error(Config) => true,
-            _ => false,
+            Ok(..) | Error(capture.Config | capture.Capacity(..) | capture.Device(..)) => false,
         },
     )
     assert(
         match capture.open(audio, base, 480, true) {
             Error(Config) => true,
-            _ => false,
+            Ok(..) | Error(capture.Config | capture.Capacity(..) | capture.Device(..)) => false,
         },
     )
     assert(
         match capture.open(audio, base, 0x100000000, true) {
             Error(Config) => true,
-            _ => false,
+            Ok(..) | Error(capture.Config | capture.Capacity(..) | capture.Device(..)) => false,
         },
     )
     assert(
         match capture.open(audio, base, 0x80000000, true) {
             Error(Device(BadArg)) => true,
-            _ => false,
+            Ok(..) | Error(capture.Config | capture.Capacity(..) | capture.Device(miniaudio.BadArg | miniaudio.AllocFail | miniaudio.BackendError | miniaudio.InvalidState | miniaudio.OutOfRange | miniaudio.Unknown(..))) => false,
         },
     )
     let cap_configs: List[
@@ -1287,7 +1287,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
         assert(
             match capture.pull(mut cap, mut wrong_out) {
                 Error(Config) => true,
-                _ => false,
+                Ok(..) | Error(capture.Config | capture.Capacity(..) | capture.Device(..)) => false,
             },
         )
         let mut out = pcm_buffer(cs)
@@ -1458,7 +1458,7 @@ fn run_e2e_impaired_seed(
                                 Error(Clock) => {
                                     done = true
                                 },
-                                Error(_) => fail("unexpected receive refusal in e2e fuzz"),
+                                Error(voip.Config | voip.FrameSize | voip.PacketSize | voip.WrongStream | voip.WrongTimestamp | voip.Clock | voip.Drain | voip.Window | voip.Opus(..) | voip.Rtp(..) | voip.RtpWrite(..) | voip.Srtp(srtp.Discarded(srtp.Malformed | srtp.Replayed | srtp.TooOld | srtp.Tampered) | srtp.Reused | srtp.Exhausted | srtp.Streams | srtp.Retired | srtp.Short | srtp.Direction | srtp.Schedule(..) | srtp.Capacity(..)) | voip.Framing(..) | voip.Capacity(..)) => fail("unexpected receive refusal in e2e fuzz"),
                             }
                         }
                     }

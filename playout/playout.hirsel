@@ -216,7 +216,7 @@ pub fn fits(p: Playout, epoch: u64, sequence: u64) -> bool noalloc {
     epoch > p.epoch
         || match place(p, sequence) {
             Outside => false,
-            _ => true,
+            Late | At(..) => true,
         }
 }
 

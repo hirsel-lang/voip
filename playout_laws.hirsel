@@ -301,7 +301,7 @@ fn voip_codec_untrusted_payload_and_offset_fuzz(f: Foreign[opus.Opus]) -> Result
                 },
                 Ok(None) => break,
                 Error(Codec(e)) => return Error(e),
-                Error(_) => fail("unexpected playout error"),
+                Error(playout.Clock | playout.FrameSize) => fail("unexpected playout error"),
             }
         }
     }
@@ -314,7 +314,7 @@ fn voip_codec_untrusted_payload_and_offset_fuzz(f: Foreign[opus.Opus]) -> Result
     assert(
         match cb_off.recover(mut d_off, b"\x48\x01\x02", 480, mut pcm_off) {
             Ok(Unavailable) => true,
-            _ => false,
+            Ok(playout.Recovered | playout.Attempted | playout.Unavailable) | Error(..) => false,
         },
     )
     // Mismatched PCM buffer size must return BufferTooSmall cleanly, never panic or corrupt.
@@ -323,19 +323,19 @@ fn voip_codec_untrusted_payload_and_offset_fuzz(f: Foreign[opus.Opus]) -> Result
     assert(
         match cb_off.decode(mut d_off, b"\x48", mut short_pcm) {
             Error(BufferTooSmall) => true,
-            _ => false,
+            Ok(..) | Error(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) => false,
         },
     )
     assert(
         match cb_off.recover(mut d_off, b"\x48", FRAME, mut short_pcm) {
             Error(BufferTooSmall) => true,
-            _ => false,
+            Ok(..) | Error(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) => false,
         },
     )
     assert(
         match cb_off.conceal(mut d_off, mut short_pcm) {
             Error(BufferTooSmall) => true,
-            _ => false,
+            Ok(..) | Error(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) => false,
         },
     )
 
@@ -406,7 +406,7 @@ fn voip_codec_untrusted_payload_and_offset_fuzz(f: Foreign[opus.Opus]) -> Result
                 Ok(Some(_)) => assert_all_finite(pcm, FRAME * ch),
                 Ok(None) => {},
                 Error(Codec(e)) => return Error(e),
-                Error(_) => fail("unexpected playout error"),
+                Error(playout.Clock | playout.FrameSize) => fail("unexpected playout error"),
             }
         }
         // Clean recovery after corrupt burst in a fresh epoch (for mono valid packets).
@@ -427,7 +427,7 @@ fn voip_codec_untrusted_payload_and_offset_fuzz(f: Foreign[opus.Opus]) -> Result
                     Ok(Some(v)) => v,
                     Ok(None) => fail("expected frame"),
                     Error(Codec(e)) => return Error(e),
-                    Error(_) => fail("unexpected error"),
+                    Error(playout.Clock | playout.FrameSize) => fail("unexpected error"),
                 }
                 assert(pl.source == Received)
                 assert_all_finite(pcm, FRAME)

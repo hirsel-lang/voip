@@ -376,7 +376,13 @@ fn decode_packet(
             Ok(Damaged)
         },
         Error(InvalidPacket) => Ok(Damaged),
-        Error(e) => Error(e),
+        Error(BadArg) => Error(BadArg),
+        Error(BufferTooSmall) => Error(BufferTooSmall),
+        Error(InternalError) => Error(InternalError),
+        Error(Unimplemented) => Error(Unimplemented),
+        Error(InvalidState) => Error(InvalidState),
+        Error(AllocFail) => Error(AllocFail),
+        Error(Unknown(code)) => Error(Unknown(take code)),
     }
 }
 
@@ -417,7 +423,13 @@ fn recover_frame(
                             return Ok(Recovered)
                         },
                         Error(InvalidPacket) => {},
-                        Error(e) => return Error(e),
+                        Error(BadArg) => return Error(BadArg),
+                        Error(BufferTooSmall) => return Error(BufferTooSmall),
+                        Error(InternalError) => return Error(InternalError),
+                        Error(Unimplemented) => return Error(Unimplemented),
+                        Error(InvalidState) => return Error(InvalidState),
+                        Error(AllocFail) => return Error(AllocFail),
+                        Error(Unknown(code)) => return Error(Unknown(take code)),
                     }
                 }
             }
@@ -429,7 +441,13 @@ fn recover_frame(
                 return Ok(Attempted)
             },
             Error(InvalidPacket) => return Ok(Unavailable),
-            Error(e) => return Error(e),
+            Error(BadArg) => return Error(BadArg),
+            Error(BufferTooSmall) => return Error(BufferTooSmall),
+            Error(InternalError) => return Error(InternalError),
+            Error(Unimplemented) => return Error(Unimplemented),
+            Error(InvalidState) => return Error(InvalidState),
+            Error(AllocFail) => return Error(AllocFail),
+            Error(Unknown(code)) => return Error(Unknown(take code)),
         }
     }
     Ok(Unavailable)
