@@ -58,7 +58,10 @@ fn decode(
             Ok(Whole)
         },
         Error(InvalidPacket) => Ok(Damaged),
-        Error(e) => Error(e),
+        Error(BadDuration) => Error(BadDuration),
+        Error(BufferTooSmall) => Error(BufferTooSmall),
+        Error(Unsupported(e)) => Error(Unsupported(e)),
+        Error(NoHistory) => Error(NoHistory),
     }
 }
 
@@ -89,7 +92,10 @@ fn recover(
             Ok(Attempted)
         },
         Error(InvalidPacket) => Ok(Unavailable),
-        Error(e) => Error(e),
+        Error(BadDuration) => Error(BadDuration),
+        Error(BufferTooSmall) => Error(BufferTooSmall),
+        Error(Unsupported(e)) => Error(Unsupported(e)),
+        Error(NoHistory) => Error(NoHistory),
     }
 }
 

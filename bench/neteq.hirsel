@@ -309,7 +309,7 @@ pub fn main(
         let duration = match args.get(argv, 1) {
             Some("quick") => 100000u64,
             Some("full") => 10000000u64,
-            _ => return Error(Exit(status: 2)),
+            None | Some(..) => return Error(Exit(status: 2)),
         }
         neteq(clk, out, source, duration, mode)
     } else if mode == "plain"
@@ -320,7 +320,7 @@ pub fn main(
         let speakers = match args.get(argv, 1) {
             Some("1") => 1u64,
             Some("6") => 6u64,
-            _ => return Error(Exit(status: 2)),
+            None | Some(..) => return Error(Exit(status: 2)),
         }
         let _ = voice(tasks, loan, f, contained, clk, out, source, mode, speakers)
     } else if mode == "voice" {

@@ -383,7 +383,7 @@ fn voice(
                 Attempted => {
                     attempted += 1
                 },
-                _ => {},
+                playout.Received | playout.Silence => {},
             }
             list.copy_from_slice(mut ready, s * VOICE * 4, pcm)
         }

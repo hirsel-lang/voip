@@ -213,7 +213,16 @@ fn nothing_from_an_earlier_epoch_is_heard() -> Result[(), playout.Error[()]] {
     assert(
         match playout.admit(mut p, late, numbered(1)) {
             Error(Epoch) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    Config
+                        | playout.Clock
+                        | playout.Epoch
+                        | playout.PacketSize
+                        | playout.Window
+                        | playout.Time
+                        | playout.Capacity(..),
+                ) => false,
         },
     )
     let first = playout.play(mut p, mut d, scripted(FRAME), 200000000, mut pcm)?
@@ -259,20 +268,29 @@ fn refused_input_and_short_output_leave_the_frame_ready() -> Result[(), playout.
     assert(
         match playout.admit(mut p, invalid, packet) {
             Error(Time) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    Config
+                        | playout.Clock
+                        | playout.Epoch
+                        | playout.PacketSize
+                        | playout.Window
+                        | playout.Time
+                        | playout.Capacity(..),
+                ) => false,
         },
     )
     assert(playout.now_ns(p) == FRAME_NS)
     assert(
         match playout.play(mut p, mut d, scripted(FRAME), 0, mut pcm) {
             Error(Clock) => true,
-            _ => false,
+            Ok(..) | Error(playout.Clock | playout.FrameSize | Codec(..)) => false,
         },
     )
     assert(
         match playout.play(mut p, mut d, scripted(FRAME), MAX_WAIT, mut short) {
             Error(FrameSize) => true,
-            _ => false,
+            Ok(..) | Error(playout.Clock | playout.FrameSize | Codec(..)) => false,
         },
     )
     assert(list.len(d.steps) == 0)
@@ -380,7 +398,14 @@ fn each_position_advances_the_decoder_once_with_what_has_arrived() -> Result[
                     },
                     Ok(Late) => assert(option.unwrap(next) > k),
                     Error(Window) => {},
-                    Error(_) => fail("a packet of this stream was refused"),
+                    Error(
+                        Config
+                            | playout.Clock
+                            | playout.Epoch
+                            | playout.PacketSize
+                            | playout.Time
+                            | playout.Capacity(..),
+                    ) => fail("a packet of this stream was refused"),
                 }
             }
         }
@@ -527,14 +552,14 @@ fn is_admit_ok(
 ) -> bool noalloc {
     match res {
         Ok(got) => got == want,
-        Error(_) => false,
+        Error(Config | Clock | Epoch | PacketSize | Window | Time | Capacity(..)) => false,
     }
 }
 
 fn is_play_none(res: Result[Option[playout.Played], playout.Error[u64]]) -> bool noalloc {
     match res {
         Ok(None) => true,
-        _ => false,
+        Ok(Some(..)) | Error(Clock | FrameSize | Codec(..)) => false,
     }
 }
 
@@ -544,7 +569,7 @@ fn is_play_some(
 ) -> bool noalloc {
     match res {
         Ok(Some(got)) => got == want,
-        _ => false,
+        Ok(None) | Error(Clock | FrameSize | Codec(..)) => false,
     }
 }
 
@@ -554,7 +579,7 @@ fn is_play_codec_err(
 ) -> bool noalloc {
     match res {
         Error(Codec(c)) => c == code,
-        _ => false,
+        Ok(..) | Error(playout.Clock | playout.FrameSize | Codec(..)) => false,
     }
 }
 
@@ -755,7 +780,12 @@ fn probe_codec(reach: u64) -> playout.Codec[Probe, u64] noalloc {
             match d.mode {
                 FFailDecode => Error(1),
                 FDamaged => Ok(Damaged),
-                _ => Ok(Whole),
+                FNormal
+                    | FAttempted
+                    | FUnavailable
+                    | FFailReset
+                    | FFailRecover
+                    | FFailConceal => Ok(Whole),
             }
         },
         recover: fn(
@@ -775,7 +805,7 @@ fn probe_codec(reach: u64) -> playout.Codec[Probe, u64] noalloc {
                 FFailRecover => Error(2),
                 FAttempted => Ok(Attempted),
                 FUnavailable => Ok(Unavailable),
-                _ => Ok(Recovered),
+                FNormal | FDamaged | FFailReset | FFailDecode | FFailConceal => Ok(Recovered),
             }
         },
         conceal: fn(mut d: Probe, mut pcm: Bytes) -> Result[(), u64] {
@@ -784,7 +814,13 @@ fn probe_codec(reach: u64) -> playout.Codec[Probe, u64] noalloc {
             d.digest = mix64(d.digest, 0xcccc)
             match d.mode {
                 FFailConceal => Error(3),
-                _ => Ok(()),
+                FNormal
+                    | FDamaged
+                    | FAttempted
+                    | FUnavailable
+                    | FFailReset
+                    | FFailDecode
+                    | FFailRecover => Ok(()),
             }
         },
         reset: fn(mut d: Probe) -> Result[(), u64] {
@@ -793,7 +829,13 @@ fn probe_codec(reach: u64) -> playout.Codec[Probe, u64] noalloc {
             d.digest = mix64(d.digest, 0xaaaa)
             match d.mode {
                 FFailReset => Error(4),
-                _ => Ok(()),
+                FNormal
+                    | FDamaged
+                    | FAttempted
+                    | FUnavailable
+                    | FFailDecode
+                    | FFailRecover
+                    | FFailConceal => Ok(()),
             }
         },
     )
@@ -993,7 +1035,16 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                         assert(
                             match res {
                                 Error(Clock) => true,
-                                _ => false,
+                                Ok(..)
+                                    | Error(
+                                        Config
+                                            | playout.Clock
+                                            | playout.Epoch
+                                            | playout.PacketSize
+                                            | playout.Window
+                                            | playout.Time
+                                            | playout.Capacity(..),
+                                    ) => false,
                             },
                         )
                         assert(playout.wait_ns(p) == before_wait)
@@ -1001,7 +1052,16 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                         assert(
                             match res {
                                 Error(PacketSize) => true,
-                                _ => false,
+                                Ok(..)
+                                    | Error(
+                                        Config
+                                            | playout.Clock
+                                            | playout.Epoch
+                                            | playout.PacketSize
+                                            | playout.Window
+                                            | playout.Time
+                                            | playout.Capacity(..),
+                                    ) => false,
                             },
                         )
                         assert(playout.wait_ns(p) == before_wait)
@@ -1009,7 +1069,16 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                         assert(
                             match res {
                                 Error(Window) => true,
-                                _ => false,
+                                Ok(..)
+                                    | Error(
+                                        Config
+                                            | playout.Clock
+                                            | playout.Epoch
+                                            | playout.PacketSize
+                                            | playout.Window
+                                            | playout.Time
+                                            | playout.Capacity(..),
+                                    ) => false,
                             },
                         )
                         assert(playout.wait_ns(p) == before_wait)
@@ -1017,7 +1086,16 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                         assert(
                             match res {
                                 Error(Epoch) => true,
-                                _ => false,
+                                Ok(..)
+                                    | Error(
+                                        Config
+                                            | playout.Clock
+                                            | playout.Epoch
+                                            | playout.PacketSize
+                                            | playout.Window
+                                            | playout.Time
+                                            | playout.Capacity(..),
+                                    ) => false,
                             },
                         )
                         assert(playout.wait_ns(p) == before_wait)
@@ -1033,7 +1111,16 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                             assert(
                                 match res {
                                     Error(Window) => true,
-                                    _ => false,
+                                    Ok(..)
+                                        | Error(
+                                            Config
+                                                | playout.Clock
+                                                | playout.Epoch
+                                                | playout.PacketSize
+                                                | playout.Window
+                                                | playout.Time
+                                                | playout.Capacity(..),
+                                        ) => false,
                                 },
                             )
                             assert(playout.wait_ns(p) == before_wait)
@@ -1060,7 +1147,16 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                             assert(
                                 match res {
                                     Error(Time) => true,
-                                    _ => false,
+                                    Ok(..)
+                                        | Error(
+                                            Config
+                                                | playout.Clock
+                                                | playout.Epoch
+                                                | playout.PacketSize
+                                                | playout.Window
+                                                | playout.Time
+                                                | playout.Capacity(..),
+                                        ) => false,
                                 },
                             )
                             assert(playout.wait_ns(p) == before_wait)
@@ -1172,7 +1268,8 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                         assert(
                             match res {
                                 Error(Clock) => true,
-                                _ => false,
+                                Ok(..)
+                                    | Error(playout.Clock | playout.FrameSize | Codec(..)) => false,
                             },
                         )
                         assert(
@@ -1185,7 +1282,8 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                         assert(
                             match res {
                                 Error(FrameSize) => true,
-                                _ => false,
+                                Ok(..)
+                                    | Error(playout.Clock | playout.FrameSize | Codec(..)) => false,
                             },
                         )
                         assert(
@@ -1425,7 +1523,12 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                                                 Concealed
                                             },
                                             FAttempted => Attempted,
-                                            _ => Recovered,
+                                            FNormal
+                                                | FDamaged
+                                                | FFailReset
+                                                | FFailDecode
+                                                | FFailRecover
+                                                | FFailConceal => Recovered,
                                         }
                                         assert(is_play_some(
                                             res,
@@ -1483,7 +1586,16 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                         assert(
                             match playout.reset(mut p, m.epoch - 1) {
                                 Error(Epoch) => true,
-                                _ => false,
+                                Ok(..)
+                                    | Error(
+                                        Config
+                                            | playout.Clock
+                                            | playout.Epoch
+                                            | playout.PacketSize
+                                            | playout.Window
+                                            | playout.Time
+                                            | playout.Capacity(..),
+                                    ) => false,
                             },
                         )
                     } else {
@@ -1627,7 +1739,16 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
         assert(
             match playout.new(cfg) {
                 Error(Config) => true,
-                _ => false,
+                Ok(..)
+                    | Error(
+                        Config
+                            | playout.Clock
+                            | playout.Epoch
+                            | playout.PacketSize
+                            | playout.Window
+                            | playout.Time
+                            | playout.Capacity(..),
+                    ) => false,
             },
         )
     }
@@ -1643,7 +1764,16 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             max_wait_ns: 0,
         )) {
             Error(Capacity(_)) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    Config
+                        | playout.Clock
+                        | playout.Epoch
+                        | playout.PacketSize
+                        | playout.Window
+                        | playout.Time
+                        | playout.Capacity(..),
+                ) => false,
         },
     )
 
@@ -1696,7 +1826,16 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
     assert(
         match playout.admit(mut p, f_end, numbered(0)) {
             Error(Window) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    Config
+                        | playout.Clock
+                        | playout.Epoch
+                        | playout.PacketSize
+                        | playout.Window
+                        | playout.Time
+                        | playout.Capacity(..),
+                ) => false,
         },
     )
     // Admit END - 1 first, then pre-settle earlier packet END - 3, then play through END - 1.
@@ -1909,14 +2048,32 @@ fn drift_estimation_and_pace_resampling_invariants() {
                         assert(
                             match playout.pace(mut p, bad_pcm, mut dst, 120000) {
                                 Error(PacketSize) => true,
-                                _ => false,
+                                Ok(..)
+                                    | Error(
+                                        Config
+                                            | playout.Clock
+                                            | playout.Epoch
+                                            | playout.PacketSize
+                                            | playout.Window
+                                            | playout.Time
+                                            | playout.Capacity(..),
+                                    ) => false,
                             },
                         )
                         if drift > 0 && frames > 2 {
                             assert(
                                 match playout.pace(mut p, pcm, mut short_dst, 120000) {
                                     Error(PacketSize) => true,
-                                    _ => false,
+                                    Ok(..)
+                                        | Error(
+                                            Config
+                                                | playout.Clock
+                                                | playout.Epoch
+                                                | playout.PacketSize
+                                                | playout.Window
+                                                | playout.Time
+                                                | playout.Capacity(..),
+                                        ) => false,
                                 },
                             )
                         }
@@ -1962,7 +2119,16 @@ fn drift_estimation_and_pace_resampling_invariants() {
     assert(
         match playout.pace(mut p1, b4, mut out8, 1000) {
             Error(PacketSize) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    Config
+                        | playout.Clock
+                        | playout.Epoch
+                        | playout.PacketSize
+                        | playout.Window
+                        | playout.Time
+                        | playout.Capacity(..),
+                ) => false,
         },
     )
     // High sample rates (where samples * 1e9 overflows u64) must still compute exact drift

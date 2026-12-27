@@ -406,7 +406,14 @@ fn untrusted_opus_payload_fuzz_recovers_cleanly_in_bounded_memory(f: Foreign[sta
         assert(
             match opus_playout.new(Mono, bad, true) {
                 Error(BadDuration) => true,
-                _ => false,
+                Ok(..)
+                    | Error(
+                        opus.InvalidPacket
+                            | opus.BadDuration
+                            | opus.BufferTooSmall
+                            | opus.Unsupported(..)
+                            | opus.NoHistory,
+                    ) => false,
             },
         )
     }
@@ -418,19 +425,40 @@ fn untrusted_opus_payload_fuzz_recovers_cleanly_in_bounded_memory(f: Foreign[sta
     assert(
         match cb_chk.decode(mut d_chk, b"\x48", mut short_dst) {
             Error(BufferTooSmall) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    opus.InvalidPacket
+                        | opus.BadDuration
+                        | opus.BufferTooSmall
+                        | opus.Unsupported(..)
+                        | opus.NoHistory,
+                ) => false,
         },
     )
     assert(
         match cb_chk.conceal(mut d_chk, mut short_dst) {
             Error(BufferTooSmall) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    opus.InvalidPacket
+                        | opus.BadDuration
+                        | opus.BufferTooSmall
+                        | opus.Unsupported(..)
+                        | opus.NoHistory,
+                ) => false,
         },
     )
     assert(
         match cb_chk.recover(mut d_chk, b"\x48", FRAME, mut short_dst) {
             Error(BufferTooSmall) => true,
-            _ => false,
+            Ok(..)
+                | Error(
+                    opus.InvalidPacket
+                        | opus.BadDuration
+                        | opus.BufferTooSmall
+                        | opus.Unsupported(..)
+                        | opus.NoHistory,
+                ) => false,
         },
     )
 
@@ -563,7 +591,16 @@ fn untrusted_opus_payload_fuzz_recovers_cleanly_in_bounded_memory(f: Foreign[sta
                         assert(
                             match playout.admit(mut p, bad_frame, oversize) {
                                 Error(PacketSize) => true,
-                                _ => false,
+                                Ok(..)
+                                    | Error(
+                                        Config
+                                            | playout.Clock
+                                            | playout.Epoch
+                                            | playout.PacketSize
+                                            | playout.Window
+                                            | playout.Time
+                                            | playout.Capacity(..),
+                                    ) => false,
                             },
                         )
                     }
@@ -905,7 +942,14 @@ fn run_differential_seed(f: Foreign[standard.Opus], seed: u64, channels: u64, fe
                 Ok(Duplicate) => {},
                 Ok(Late) => {},
                 Error(Window) => {},
-                Error(_) => fail("unexpected playout admit refusal"),
+                Error(
+                    Config
+                        | playout.Clock
+                        | playout.Epoch
+                        | playout.PacketSize
+                        | playout.Time
+                        | playout.Capacity(..),
+                ) => fail("unexpected playout admit refusal"),
             }
             ev_idx += 1
         }
@@ -947,7 +991,12 @@ fn run_differential_seed(f: Foreign[standard.Opus], seed: u64, channels: u64, fe
                             ))
                             assert(pl.source == Concealed)
                         },
-                        Error(_) => fail("unexpected direct decode error"),
+                        Error(
+                            opus.BadDuration
+                                | opus.BufferTooSmall
+                                | opus.Unsupported(..)
+                                | opus.NoHistory,
+                        ) => fail("unexpected direct decode error"),
                     }
                 } else {
                     let _ = result
@@ -971,7 +1020,12 @@ fn run_differential_seed(f: Foreign[standard.Opus], seed: u64, channels: u64, fe
                                 assert(pl.source == Attempted)
                             },
                             Error(InvalidPacket) => {},
-                            Error(_) => fail("unexpected direct recover error"),
+                            Error(
+                                opus.BadDuration
+                                    | opus.BufferTooSmall
+                                    | opus.Unsupported(..)
+                                    | opus.NoHistory,
+                            ) => fail("unexpected direct recover error"),
                         }
                     }
                 }
