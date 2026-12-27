@@ -323,19 +323,49 @@ fn voip_codec_untrusted_payload_and_offset_fuzz(f: Foreign[opus.Opus]) -> Result
     assert(
         match cb_off.decode(mut d_off, b"\x48", mut short_pcm) {
             Error(BufferTooSmall) => true,
-            Ok(..) | Error(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) => false,
+            Ok(..)
+                | Error(
+                    opus.BadArg
+                        | opus.BufferTooSmall
+                        | opus.InternalError
+                        | opus.InvalidPacket
+                        | opus.Unimplemented
+                        | opus.InvalidState
+                        | opus.AllocFail
+                        | opus.Unknown(..),
+                ) => false,
         },
     )
     assert(
         match cb_off.recover(mut d_off, b"\x48", FRAME, mut short_pcm) {
             Error(BufferTooSmall) => true,
-            Ok(..) | Error(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) => false,
+            Ok(..)
+                | Error(
+                    opus.BadArg
+                        | opus.BufferTooSmall
+                        | opus.InternalError
+                        | opus.InvalidPacket
+                        | opus.Unimplemented
+                        | opus.InvalidState
+                        | opus.AllocFail
+                        | opus.Unknown(..),
+                ) => false,
         },
     )
     assert(
         match cb_off.conceal(mut d_off, mut short_pcm) {
             Error(BufferTooSmall) => true,
-            Ok(..) | Error(opus.BadArg | opus.BufferTooSmall | opus.InternalError | opus.InvalidPacket | opus.Unimplemented | opus.InvalidState | opus.AllocFail | opus.Unknown(..)) => false,
+            Ok(..)
+                | Error(
+                    opus.BadArg
+                        | opus.BufferTooSmall
+                        | opus.InternalError
+                        | opus.InvalidPacket
+                        | opus.Unimplemented
+                        | opus.InvalidState
+                        | opus.AllocFail
+                        | opus.Unknown(..),
+                ) => false,
         },
     )
 
