@@ -2,7 +2,7 @@ pkg_v1.Workspace(
     members: ["playout", "opus_playout", "bench"],
     root_package: Some(Package(
         name: "hirsel.ai/voip",
-        version: "1.0.4",
+        version: "2.0.0",
         min_hirsel: "0.6.0",
         description: Some(
             "Bounded real-time Opus and SRTP audio pipeline with adaptive jitter playout.",
@@ -58,7 +58,7 @@ pkg_v1.Workspace(
             ),
             (
                 "playout",
-                Path(package: "hirsel.ai/playout", major: 1, path: "playout", authority: []),
+                Path(package: "hirsel.ai/playout", major: 2, path: "playout", authority: []),
             ),
             (
                 "rtp",

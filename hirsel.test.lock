@@ -51,14 +51,14 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/opus_playout@0", LockRow(
             kind: Member(
-                version: "0.1.1",
+                version: "0.2.0",
                 dir: "opus_playout",
             ),
-            edges: ["hirsel.ai/opus@0", "hirsel.ai/opus_native@1", "hirsel.ai/playout@1", "std@1"],
+            edges: ["hirsel.ai/opus@0", "hirsel.ai/opus_native@1", "hirsel.ai/playout@2", "std@1"],
         )),
-        ("hirsel.ai/playout@1", LockRow(
+        ("hirsel.ai/playout@2", LockRow(
             kind: Member(
-                version: "1.0.1",
+                version: "2.0.0",
                 dir: "playout",
             ),
             edges: ["std@1"],
@@ -68,7 +68,7 @@ pkg_v1.Lock(
                 version: "0.1.0",
                 dir: "bench",
             ),
-            edges: ["hirsel.ai/opus_dnn@1", "hirsel.ai/opus_native@1", "hirsel.ai/opus_playout@0", "hirsel.ai/playout@1", "hirsel.ai/voip@1", "std@1"],
+            edges: ["hirsel.ai/opus_dnn@1", "hirsel.ai/opus_native@1", "hirsel.ai/opus_playout@0", "hirsel.ai/playout@2", "hirsel.ai/voip@2", "std@1"],
         )),
         ("hirsel.ai/rtp@1", LockRow(
             kind: Published(
@@ -86,12 +86,12 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/rtp@1", "replay@1", "std@1"],
         )),
-        ("hirsel.ai/voip@1", LockRow(
+        ("hirsel.ai/voip@2", LockRow(
             kind: Member(
-                version: "1.0.4",
+                version: "2.0.0",
                 dir: ".",
             ),
-            edges: ["hirsel.ai/media_bits@1", "hirsel.ai/miniaudio@1", "hirsel.ai/opus_dnn@1", "hirsel.ai/playout@1", "hirsel.ai/rtp@1", "hirsel.ai/srtp@1", "std@1"],
+            edges: ["hirsel.ai/media_bits@1", "hirsel.ai/miniaudio@1", "hirsel.ai/opus_dnn@1", "hirsel.ai/playout@2", "hirsel.ai/rtp@1", "hirsel.ai/srtp@1", "std@1"],
         )),
         ("replay@1", LockRow(
             kind: Toolchain,

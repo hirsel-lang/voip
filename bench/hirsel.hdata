@@ -32,9 +32,9 @@ pkg_v1.Package(
         ),
         (
             "playout",
-            Path(package: "hirsel.ai/playout", major: 1, path: "../playout", authority: []),
+            Path(package: "hirsel.ai/playout", major: 2, path: "../playout", authority: []),
         ),
-        ("voip", Path(package: "hirsel.ai/voip", major: 1, path: "..", authority: [Foreign])),
+        ("voip", Path(package: "hirsel.ai/voip", major: 2, path: "..", authority: [Foreign])),
         (
             "opus",
             Published(
