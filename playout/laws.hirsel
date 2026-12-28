@@ -66,6 +66,7 @@ fn queue(window: u64) -> playout.Playout {
         window: window,
         min_wait_ns: MIN_WAIT,
         max_wait_ns: MAX_WAIT,
+        target: None,
     )))
 }
 
@@ -599,54 +600,74 @@ type ModelPacket {
     hash: u64
 }
 
-type ModelSlot = MEmpty | MHeld(ModelPacket)
+type ModelSlot = MEmpty(u64) | MHeld(ModelPacket)
 
 type Model {
+    rate: u64,
     window: u64,
     frame_samples: u64,
     packet_bytes: u64,
     min_wait_ns: u64,
     max_wait_ns: u64,
+    target: Option[playout.Target],
     epoch: u64,
     now_ns: u64,
     started: bool,
     settled: bool,
     fresh: bool,
+    since_ns: u64,
     next: u64,
     highest: u64,
     played: Option[u64],
+    surplus_since_ns: Option[u64],
+    surplus_min: u64,
+    surplus_budget: u64,
     reordered: u64,
     late: u64,
     missing: u64,
     out_of_time: u64,
     skipped: u64,
+    skipped_silence: u64,
     slots: List[ModelSlot]
 }
 
 fn model_new(cfg: playout.Config) -> Model {
     let mut slots: List[ModelSlot] = list.new()
-    list.fill(mut slots, cfg.window, MEmpty)
+    list.fill(mut slots, cfg.window, MEmpty(0))
     Model(
+        rate: cfg.format.rate,
         window: cfg.window,
         frame_samples: cfg.frame_samples,
         packet_bytes: cfg.packet_bytes,
         min_wait_ns: cfg.min_wait_ns,
         max_wait_ns: cfg.max_wait_ns,
+        target: cfg.target,
         epoch: 0,
         now_ns: 0,
         started: false,
         settled: false,
         fresh: true,
+        since_ns: 0,
         next: 0,
         highest: 0,
         played: None,
+        surplus_since_ns: None,
+        surplus_min: 0,
+        surplus_budget: 0,
         reordered: 0,
         late: 0,
         missing: 0,
         out_of_time: 0,
         skipped: 0,
+        skipped_silence: 0,
         slots: take slots,
     )
+}
+
+fn model_clear_surplus(mut m: Model) noalloc {
+    m.surplus_since_ns = None
+    m.surplus_min = 0
+    m.surplus_budget = 0
 }
 
 fn model_begin(mut m: Model, epoch: u64) noalloc {
@@ -660,6 +681,108 @@ fn model_begin(mut m: Model, epoch: u64) noalloc {
     m.missing = 0
     m.out_of_time = 0
     m.skipped = 0
+    m.skipped_silence = 0
+    model_clear_surplus(mut m)
+}
+
+fn model_held(m: Model) -> u64 noalloc {
+    if !m.started || m.next > m.highest {
+        return 0
+    }
+    m.highest - m.next + 1
+}
+
+fn model_samples_to_ns(samples: u64, rate: u64, ns_per_sec: u64) -> u64 noalloc {
+    let secs = samples / rate
+    let mut rem = samples % rate
+    let mut den = rate
+    let limit = U64_MAX / ns_per_sec
+    while rem > limit {
+        rem = rem >> 1
+        den = den >> 1
+    }
+    int.saturating_add(int.saturating_mul(secs, ns_per_sec), rem * ns_per_sec / den)
+}
+
+fn model_wait_frames(m: Model, wait_ns: u64) -> u64 noalloc {
+    if wait_ns == 0 {
+        return 0
+    }
+    let frame_ns = model_samples_to_ns(m.frame_samples, m.rate, 1000000000)
+    if frame_ns == 0 {
+        return U64_MAX
+    }
+    (wait_ns - 1) / frame_ns + 1
+}
+
+fn model_floor(m: Model, target: playout.Target, wait_ns: u64) -> u64 noalloc {
+    order.max(target.depth, model_wait_frames(m, wait_ns))
+}
+
+fn model_position_ready(m: Model, position: u64, now_ns: u64, wait_ns: u64) -> bool noalloc {
+    if position > m.highest {
+        return false
+    }
+    match m.slots[position % m.window] {
+        MHeld(_) => true,
+        MEmpty(since) => int.saturating_sub(now_ns, since) >= wait_ns,
+    }
+}
+
+fn model_ready(m: Model, now_ns: u64, wait_ns: u64) -> bool noalloc {
+    if !m.started || m.next > m.highest {
+        return false
+    }
+    let settled = m.settled
+        || m.highest - m.next + 1 >= m.window
+        || int.saturating_sub(now_ns, m.since_ns) >= wait_ns
+    settled && model_position_ready(m, m.next, now_ns, wait_ns)
+}
+
+fn model_can_skip_silence(m: Model, now_ns: u64, wait_ns: u64) -> bool noalloc {
+    let Some(target) = m.target else {
+        return false
+    }
+    if !m.settled || m.fresh || m.surplus_budget == 0 {
+        return false
+    }
+    let floor = model_floor(m, target, wait_ns)
+    let depth = model_held(m)
+    if depth < 2 || depth - 2 < floor {
+        return false
+    }
+    let MHeld(pkt) = m.slots[m.next % m.window] else {
+        return false
+    }
+    pkt.silence && !pkt.start && model_position_ready(m, m.next + 1, now_ns, wait_ns)
+}
+
+fn model_observe_depth(mut m: Model, now_ns: u64, wait_ns: u64) noalloc {
+    let Some(target) = m.target else {
+        return
+    }
+    let depth = model_held(m)
+    let floor_min = model_floor(m, target, m.min_wait_ns)
+    if depth <= floor_min {
+        model_clear_surplus(mut m)
+        return
+    }
+    let floor = model_floor(m, target, wait_ns)
+    let available = int.saturating_sub(depth, floor)
+    if m.surplus_budget > available {
+        m.surplus_budget = available
+    }
+    let Some(since) = m.surplus_since_ns else {
+        m.surplus_since_ns = Some(now_ns)
+        m.surplus_min = depth
+        return
+    }
+    m.surplus_min = order.min(m.surplus_min, depth)
+    if int.saturating_sub(now_ns, since) >= target.window_ns {
+        m.surplus_budget = int.saturating_sub(m.surplus_min, floor)
+        m.surplus_since_ns = None
+        m.surplus_min = 0
+    }
 }
 
 fn model_follows(m: Model, earlier: u64, later: u64, positions: u64) -> bool noalloc {
@@ -848,17 +971,20 @@ fn check_stats(p: playout.Playout, m: Model) noalloc {
     assert(s.missing == m.missing)
     assert(s.out_of_time == m.out_of_time)
     assert(s.skipped == m.skipped)
+    assert(s.skipped_silence == m.skipped_silence)
     assert(s.drift_ppm >= -120000 && s.drift_ppm <= 120000)
     assert(playout.now_ns(p) == m.now_ns)
+    assert(playout.held(p) == model_held(m))
     let w = playout.wait_ns(p)
     assert(w >= m.min_wait_ns && w <= m.max_wait_ns)
 }
 
-fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
+fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats, u64) {
     let mut plan = std.sim.world.plan(seed)
     let windows: List[u64] = [1, 2, 4, 8, 16, 64]
     let frames_list: List[u64] = [120, 240, 480, 960, 1920, 2880]
     let rates: List[u64] = [8000, 16000, 32000, 48000]
+    let target_windows: List[u64] = [1, 20000000, 40000000, 80000000, 120000000]
     let window = windows[std.sim.world.pick(mut plan, list.len(windows))]
     let frame_samples = frames_list[std.sim.world.pick(mut plan, list.len(frames_list))]
     let rate = rates[std.sim.world.pick(mut plan, list.len(rates))]
@@ -867,6 +993,14 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
     let min_wait = std.sim.world.pick(mut plan, 4) * 10000000
     let max_wait = min_wait + std.sim.world.pick(mut plan, 5) * 20000000
     let reach = std.sim.world.pick(mut plan, 4) * frame_samples
+    let target: Option[playout.Target] = if std.sim.world.pick(mut plan, 3) == 0 {
+        None
+    } else {
+        Some(playout.Target(
+            depth: std.sim.world.pick(mut plan, 3),
+            window_ns: target_windows[std.sim.world.pick(mut plan, list.len(target_windows))],
+        ))
+    }
     let cfg = playout.Config(
         format: playout.Format(rate: rate, channels: channels),
         frame_samples: frame_samples,
@@ -874,6 +1008,7 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
         window: window,
         min_wait_ns: min_wait,
         max_wait_ns: max_wait,
+        target: target,
     )
     let mut p = result.unwrap(playout.new(cfg))
     let mut m = model_new(cfg)
@@ -903,25 +1038,48 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
     let mut last_played_seq: Option[u64] = None
     let mut last_played_time: Option[u64] = None
     let mut burst_skip: u64 = 0
+    let mut burst_admit: u64 = 0
+    let mut session_skipped_silence: u64 = 0
     let _ = result.unwrap(
         bound bytes 0 {
             for step in 0u64 .. steps {
                 check_stats(p, m)
-                let op = std.sim.world.pick(mut plan, 100)
+                if burst_admit == 0
+                    && option.is_some(m.target)
+                    && std.sim.world.pick(mut plan, 25) == 0 {
+                    burst_admit = 4 + std.sim.world.pick(mut plan, 5)
+                }
+                let in_burst = burst_admit > 0
+                let op = if in_burst {
+                    burst_admit -= 1
+                    0u64
+                } else {
+                    std.sim.world.pick(mut plan, 100)
+                }
                 if op < 48 {
                     // Admit: normal, burst loss, reorder, duplicate, late, far-future, bad time,
                     // oversized, zero-len, silence/DTX pause, backward clock, or epoch bump.
-                    let dt = match std.sim.world.pick(mut plan, 10) {
-                        0 => 0u64,
-                        1 => 1000000000u64,
-                        _ => std.sim.world.pick(mut plan, 35000000),
+                    let dt = if in_burst {
+                        0u64
+                    } else {
+                        match std.sim.world.pick(mut plan, 10) {
+                            0 => 0u64,
+                            1 => 1000000000u64,
+                            _ => std.sim.world.pick(mut plan, 35000000),
+                        }
                     }
-                    let arrival_ns = if std.sim.world.pick(mut plan, 25) == 0 && now > 0 {
+                    let arrival_ns = if !in_burst
+                        && std.sim.world.pick(mut plan, 25) == 0
+                        && now > 0 {
                         now - 1
                     } else {
                         now + dt
                     }
-                    let epoch_pick = std.sim.world.pick(mut plan, 60)
+                    let epoch_pick = if in_burst {
+                        2u64
+                    } else {
+                        std.sim.world.pick(mut plan, 60)
+                    }
                     let epoch = if epoch_pick == 0 && m.epoch > 0 {
                         m.epoch - 1
                     } else if epoch_pick == 1 {
@@ -932,7 +1090,11 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                     let mut seq = seq_cursor
                     let mut ftime = time_cursor
                     let mut start = false
-                    let silence = std.sim.world.pick(mut plan, 6) == 0
+                    let silence = if option.is_some(m.target) {
+                        std.sim.world.pick(mut plan, 2) == 0
+                    } else {
+                        std.sim.world.pick(mut plan, 6) == 0
+                    }
                     if epoch > m.epoch {
                         seq = if std.sim.world.pick(mut plan, 2) == 0 {
                             65532
@@ -942,19 +1104,25 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                         ftime = 0xfffffc00 + std.sim.world.pick(mut plan, 10) * frame_samples
                         start = true
                     } else {
-                        let shape = std.sim.world.pick(mut plan, 12)
+                        let shape = if in_burst {
+                            0u64
+                        } else {
+                            std.sim.world.pick(mut plan, 12)
+                        }
                         if shape < 5 {
-                            if burst_skip == 0 && std.sim.world.pick(mut plan, 5) == 0 {
+                            if !in_burst
+                                && burst_skip == 0
+                                && std.sim.world.pick(mut plan, 5) == 0 {
                                 burst_skip = 1 + std.sim.world.pick(mut plan, 4)
                             }
-                            let skip = if burst_skip > 0 {
+                            let skip = if !in_burst && burst_skip > 0 {
                                 let k = burst_skip
                                 burst_skip = 0
                                 k
                             } else {
                                 0u64
                             }
-                            let pause = if std.sim.world.pick(mut plan, 8) == 0 {
+                            let pause = if !in_burst && std.sim.world.pick(mut plan, 8) == 0 {
                                 start = true
                                 1 + std.sim.world.pick(mut plan, 6)
                             } else {
@@ -1137,7 +1305,7 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                             && (
                                 match m.slots[seq % m.window] {
                                     MHeld(_) => true,
-                                    MEmpty => false,
+                                    MEmpty(_) => false,
                                 }
                             ) {
                             assert(is_admit_ok(res, Duplicate))
@@ -1169,19 +1337,21 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                             }
                             if !m.started {
                                 m.started = true
+                                m.since_ns = arrival_ns
                                 m.next = seq
                                 m.highest = seq
                             } else if seq > m.highest {
                                 for i in m.highest + 1 .. seq {
-                                    m.slots[i % m.window] = MEmpty
+                                    m.slots[i % m.window] = MEmpty(arrival_ns)
                                 }
                                 m.highest = seq
                             } else {
                                 m.reordered += 1
                             }
                             if seq < m.next {
+                                let since = m.since_ns
                                 for i in seq + 1 .. m.next {
-                                    m.slots[i % m.window] = MEmpty
+                                    m.slots[i % m.window] = MEmpty(since)
                                 }
                                 m.next = seq
                             }
@@ -1241,7 +1411,10 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                         6 => FFailConceal,
                         _ => FNormal,
                     }
+                    let wait_before = playout.wait_ns(p)
+                    let drift_before = playout.stats(p).drift_ppm
                     let was_ready = playout.ready(p, play_now)
+                    assert(was_ready == model_ready(m, play_now, wait_before))
                     let prev_resets = probe.resets
                     let prev_decodes = probe.decodes
                     let prev_recovers = probe.recovers
@@ -1293,14 +1466,19 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                                 && probe.conceals == prev_conceals,
                         )
                     } else {
+                        assert(playout.stats(p).drift_ppm == drift_before)
                         m.now_ns = play_now
                         now = play_now
                         if !was_ready {
                             if !due || !m.settled || m.next == U64_MAX {
+                                if model_held(m) == 0 {
+                                    model_clear_surplus(mut m)
+                                }
                                 assert(is_play_none(res))
                             } else if m.next > m.highest {
                                 let last = option.unwrap(m.played)
                                 if last > U64_MAX - m.frame_samples {
+                                    model_clear_surplus(mut m)
                                     assert(is_play_none(res))
                                 } else {
                                     let seq = m.next
@@ -1309,6 +1487,7 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                                     m.played = Some(time)
                                     m.next += 1
                                     m.missing += 1
+                                    model_clear_surplus(mut m)
                                     assert(probe.conceals == prev_conceals + 1)
                                     if let Some(prev_s) = last_played_seq {
                                         assert(seq == prev_s + 1)
@@ -1356,6 +1535,7 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                                 let back = cover.time - time
                                 m.played = Some(time)
                                 m.missing += 1
+                                model_observe_depth(mut m, play_now, wait_before)
                                 if let Some(prev_s) = last_played_seq {
                                     assert(pos == prev_s + 1)
                                 }
@@ -1442,12 +1622,69 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                                 }
                                 m.fresh = false
                             }
+                            let mut expected_decodes = prev_decodes
+                            let mut did_skip = false
+                            if model_can_skip_silence(m, play_now, wait_before) {
+                                let skip_pos = m.next
+                                m.next += 1
+                                match m.slots[skip_pos % m.window] {
+                                    MHeld(pkt) => {
+                                        assert(pkt.silence && !pkt.start)
+                                        m.played = Some(pkt.time)
+                                        if let Some(prev_s) = last_played_seq {
+                                            assert(skip_pos == prev_s + 1)
+                                        }
+                                        if let Some(prev_t) = last_played_time {
+                                            assert(pkt.time >= prev_t + m.frame_samples)
+                                        }
+                                        last_played_seq = Some(skip_pos)
+                                        last_played_time = Some(pkt.time)
+                                        expected_decodes += 1
+                                        if probe.mode == FFailDecode {
+                                            assert(probe.decodes == expected_decodes)
+                                            assert(is_play_codec_err(res, 1))
+                                            model_observe_depth(mut m, play_now, wait_before)
+                                            continue
+                                        }
+                                        if probe.mode == FDamaged {
+                                            assert(
+                                                probe.decodes == expected_decodes
+                                                    && probe.conceals == prev_conceals + 1,
+                                            )
+                                            assert(is_play_some(
+                                                res,
+                                                playout.Played(
+                                                    epoch: m.epoch,
+                                                    sequence: skip_pos,
+                                                    time: pkt.time,
+                                                    source: Concealed,
+                                                ),
+                                            ))
+                                            model_observe_depth(mut m, play_now, wait_before)
+                                            played_in_epoch += 1
+                                            trace = mix64(trace, skip_pos ^ pkt.time)
+                                            continue
+                                        }
+                                        m.skipped_silence += 1
+                                        session_skipped_silence += 1
+                                        m.surplus_budget -= 1
+                                        did_skip = true
+                                        trace = mix64(trace, skip_pos ^ pkt.time)
+                                    },
+                                    MEmpty(_) => fail("skipping a missing slot"),
+                                }
+                            }
                             let pos = m.next
                             m.settled = true
                             m.next += 1
                             match m.slots[pos % m.window] {
                                 MHeld(pkt) => {
                                     m.played = Some(pkt.time)
+                                    model_observe_depth(mut m, play_now, wait_before)
+                                    if did_skip {
+                                        let t = option.unwrap(m.target)
+                                        assert(playout.held(p) >= model_floor(m, t, wait_before))
+                                    }
                                     if let Some(prev_s) = last_played_seq {
                                         assert(pos == prev_s + 1)
                                     }
@@ -1456,7 +1693,7 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                                     }
                                     last_played_seq = Some(pos)
                                     last_played_time = Some(pkt.time)
-                                    assert(probe.decodes == prev_decodes + 1)
+                                    assert(probe.decodes == expected_decodes + 1)
                                     assert(probe.last_len == pkt.len && probe.last_hash == pkt.hash)
                                     if probe.mode == FFailDecode {
                                         assert(is_play_codec_err(res, 1))
@@ -1482,7 +1719,7 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                                     played_in_epoch += 1
                                     trace = mix64(trace, pos ^ pkt.time)
                                 },
-                                MEmpty => {
+                                MEmpty(_) => {
                                     let (at, cover) = option.unwrap(model_held_after(m, pos))
                                     let time = if cover.start {
                                         option.unwrap(m.played) + m.frame_samples
@@ -1492,6 +1729,11 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                                     let back = cover.time - time
                                     m.played = Some(time)
                                     m.missing += 1
+                                    model_observe_depth(mut m, play_now, wait_before)
+                                    if did_skip {
+                                        let t = option.unwrap(m.target)
+                                        assert(playout.held(p) >= model_floor(m, t, wait_before))
+                                    }
                                     if let Some(prev_s) = last_played_seq {
                                         assert(pos == prev_s + 1)
                                     }
@@ -1573,6 +1815,7 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
                         m.played = None
                         m.fresh = true
                         m.settled = true
+                        model_clear_surplus(mut m)
                         last_played_seq = None
                         last_played_time = None
                         s
@@ -1614,7 +1857,7 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats) {
         },
     )
     check_stats(p, m)
-    (mix64(trace, probe.digest ^ played_in_epoch), playout.stats(p))
+    (mix64(trace, probe.digest ^ played_in_epoch), playout.stats(p), session_skipped_silence)
 }
 
 /// Multi-thousand-step model-based state-machine fuzzing across configs, burst loss, reordering,
@@ -1626,31 +1869,36 @@ fn state_machine_fuzz_matches_reference_model_and_accounting() {
     let mut total_missing = 0u64
     let mut total_out_of_time = 0u64
     let mut total_skipped = 0u64
+    let mut total_skipped_silence = 0u64
     for seed in 0u64 .. 16 {
-        let (digest1, stats1) = run_fuzz_session(seed + 100, 450)
+        let (digest1, stats1, sil1) = run_fuzz_session(seed + 100, 450)
         // Deterministic replay check on a subset of seeds.
         if seed < 4 {
-            let (digest2, stats2) = run_fuzz_session(seed + 100, 450)
+            let (digest2, stats2, sil2) = run_fuzz_session(seed + 100, 450)
             assert(digest1 == digest2)
+            assert(sil1 == sil2)
             assert(stats1.drift_ppm == stats2.drift_ppm)
             assert(stats1.reordered == stats2.reordered)
             assert(stats1.late == stats2.late)
             assert(stats1.missing == stats2.missing)
             assert(stats1.out_of_time == stats2.out_of_time)
             assert(stats1.skipped == stats2.skipped)
+            assert(stats1.skipped_silence == stats2.skipped_silence)
         }
         total_reordered += stats1.reordered
         total_late += stats1.late
         total_missing += stats1.missing
         total_out_of_time += stats1.out_of_time
         total_skipped += stats1.skipped
+        total_skipped_silence += sil1
     }
     assert(
         total_reordered > 0
             && total_late > 0
             && total_missing > 0
             && total_out_of_time > 0
-            && total_skipped > 0,
+            && total_skipped > 0
+            && total_skipped_silence > 0,
     )
 }
 
@@ -1669,6 +1917,7 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             window: 8,
             min_wait_ns: 0,
             max_wait_ns: 0,
+            target: None,
         ),
         playout.Config(
             format: playout.Format(rate: 48000, channels: 0),
@@ -1677,6 +1926,7 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             window: 8,
             min_wait_ns: 0,
             max_wait_ns: 0,
+            target: None,
         ),
         playout.Config(
             format: playout.Format(rate: 48000, channels: 3),
@@ -1685,6 +1935,7 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             window: 8,
             min_wait_ns: 0,
             max_wait_ns: 0,
+            target: None,
         ),
         playout.Config(
             format: playout.Format(rate: 48000, channels: 1),
@@ -1693,6 +1944,7 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             window: 8,
             min_wait_ns: 0,
             max_wait_ns: 0,
+            target: None,
         ),
         playout.Config(
             format: playout.Format(rate: 48000, channels: 2),
@@ -1701,6 +1953,7 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             window: 8,
             min_wait_ns: 0,
             max_wait_ns: 0,
+            target: None,
         ),
         playout.Config(
             format: playout.Format(rate: 48000, channels: 1),
@@ -1709,6 +1962,7 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             window: 8,
             min_wait_ns: 0,
             max_wait_ns: 0,
+            target: None,
         ),
         playout.Config(
             format: playout.Format(rate: 48000, channels: 1),
@@ -1717,6 +1971,7 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             window: 0,
             min_wait_ns: 0,
             max_wait_ns: 0,
+            target: None,
         ),
         playout.Config(
             format: playout.Format(rate: 48000, channels: 1),
@@ -1725,6 +1980,7 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             window: 32769,
             min_wait_ns: 0,
             max_wait_ns: 0,
+            target: None,
         ),
         playout.Config(
             format: playout.Format(rate: 48000, channels: 1),
@@ -1733,6 +1989,16 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             window: 8,
             min_wait_ns: 100,
             max_wait_ns: 99,
+            target: None,
+        ),
+        playout.Config(
+            format: playout.Format(rate: 48000, channels: 1),
+            frame_samples: 960,
+            packet_bytes: 64,
+            window: 8,
+            min_wait_ns: 0,
+            max_wait_ns: 0,
+            target: Some(playout.Target(depth: 2, window_ns: 0)),
         ),
     ]
     for cfg in bad_configs {
@@ -1762,6 +2028,7 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
             window: 2,
             min_wait_ns: 0,
             max_wait_ns: 0,
+            target: None,
         )) {
             Error(Capacity(_)) => true,
             Ok(..)
@@ -1787,6 +2054,7 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
         window: 32768,
         min_wait_ns: 0,
         max_wait_ns: 0,
+        target: None,
     )))
     let mut pcm120: Bytes = list.new()
     list.fill(mut pcm120, 120 * 4, 0)
@@ -1857,16 +2125,90 @@ fn wraparound_boundaries_and_clock_jumps_never_overflow_or_trap() -> Result[(), 
         silence: false,
     )
     assert(result.unwrap(playout.admit(mut p, f_lo, numbered(1))) == Queued)
+    // Held counts END - 3, missing END - 2, and END - 1.
+    assert(playout.held(p) == 3)
     let played1 = option.unwrap(playout.play(mut p, mut d, codec, U64_MAX, mut pcm)?)
     assert(played1.sequence == U64_MAX - 3 && played1.time == U64_MAX - 2 * FRAME)
+    assert(playout.held(p) == 2)
     let played2 = option.unwrap(playout.play(mut p, mut d, codec, U64_MAX, mut pcm)?)
     assert(
         played2.sequence == U64_MAX - 2
             && played2.time == U64_MAX - FRAME
             && played2.source == Recovered,
     )
+    assert(playout.held(p) == 1)
     let played3 = option.unwrap(playout.play(mut p, mut d, codec, U64_MAX, mut pcm)?)
     assert(played3.sequence == U64_MAX - 1 && played3.time == U64_MAX && played3.source == Received)
+    assert(playout.held(p) == 0)
+    // Extreme Target depth/window values at END never overflow.
+    for extreme_target in [
+        playout.Target(depth: U64_MAX, window_ns: U64_MAX),
+        playout.Target(depth: 0, window_ns: 1),
+    ] {
+        let mut pe = result
+            .unwrap(playout
+            .new(playout.Config(
+            format: playout.Format(rate: 48000, channels: 1),
+            frame_samples: FRAME,
+            packet_bytes: 400,
+            window: 8,
+            min_wait_ns: 0,
+            max_wait_ns: U64_MAX,
+            target: Some(extreme_target),
+        )))
+        let mut de = Script(steps: list.new())
+        assert(
+            result
+                .unwrap(playout.admit(
+                mut pe,
+                playout.Frame(
+                    arrival_ns: U64_MAX - 2,
+                    epoch: 0,
+                    sequence: U64_MAX - 3,
+                    time: U64_MAX - 2 * FRAME,
+                    start: false,
+                    silence: true,
+                ),
+                numbered(1),
+            ))
+                == Queued,
+        )
+        assert(
+            result
+                .unwrap(playout.admit(
+                mut pe,
+                playout.Frame(
+                    arrival_ns: U64_MAX - 1,
+                    epoch: 0,
+                    sequence: U64_MAX - 2,
+                    time: U64_MAX - FRAME,
+                    start: false,
+                    silence: true,
+                ),
+                numbered(2),
+            ))
+                == Queued,
+        )
+        assert(
+            result
+                .unwrap(playout.admit(
+                mut pe,
+                playout.Frame(
+                    arrival_ns: U64_MAX,
+                    epoch: 0,
+                    sequence: U64_MAX - 1,
+                    time: U64_MAX,
+                    start: false,
+                    silence: false,
+                ),
+                numbered(3),
+            ))
+                == Queued,
+        )
+        let _ = playout.play(mut pe, mut de, codec, U64_MAX, mut pcm)?
+        let _ = playout.play(mut pe, mut de, codec, U64_MAX, mut pcm)?
+        let _ = playout.play(mut pe, mut de, codec, U64_MAX, mut pcm)?
+    }
     // Now next == END and played == END: play_due returns None without overflow.
     let edge_budget = playout.Budget(deadline_ns: U64_MAX, recovery_ns: U64_MAX)
     assert(playout.play_due(mut p, mut d, codec, U64_MAX, edge_budget, mut pcm)? == None)
@@ -1985,6 +2327,7 @@ fn drift_estimation_and_pace_resampling_invariants() {
                 window: 128,
                 min_wait_ns: 0,
                 max_wait_ns: 100000000,
+                target: None,
             )
             let mut p = result.unwrap(playout.new(cfg))
             let mut twin = result.unwrap(playout.new(cfg))
@@ -2113,6 +2456,7 @@ fn drift_estimation_and_pace_resampling_invariants() {
         window: 4,
         min_wait_ns: 0,
         max_wait_ns: 0,
+        target: None,
     )))
     let mut b4: Bytes = b"\x00\x00\x00\x00"
     let mut out8: Bytes = b"\x00\x00\x00\x00\x00\x00\x00\x00"
@@ -2143,6 +2487,7 @@ fn drift_estimation_and_pace_resampling_invariants() {
             window: 8,
             min_wait_ns: 10000000,
             max_wait_ns: 100000000,
+            target: None,
         )))
         assert(
             result
@@ -2227,6 +2572,7 @@ fn drift_estimation_and_pace_resampling_invariants() {
         window: 4,
         min_wait_ns: 0,
         max_wait_ns: 100000000,
+        target: None,
     )))
     assert(
         result
@@ -2261,4 +2607,215 @@ fn drift_estimation_and_pace_resampling_invariants() {
             == Queued,
     )
     assert(playout.stats(p_max_rate).drift_ppm == 0)
+}
+
+/// After a delivery stall and burst, speech plays in order without dropping anything,
+/// then silent frames are skipped to return held delay to the target depth while
+/// advancing the decoder for every position and leaving drift untouched.
+@test
+fn target_depth_skips_silence_after_a_stall_without_dropping_speech() -> Result[
+    (),
+    playout.Error[()],
+] {
+    let target = Some(playout.Target(depth: 2, window_ns: 200000000))
+    let with_target = playout.Config(
+        format: playout.Format(rate: 48000, channels: 1),
+        frame_samples: FRAME,
+        packet_bytes: 400,
+        window: 32,
+        min_wait_ns: FRAME_NS,
+        max_wait_ns: MAX_WAIT,
+        target: target,
+    )
+    let without_target = playout.Config(
+        format: playout.Format(rate: 48000, channels: 1),
+        frame_samples: FRAME,
+        packet_bytes: 400,
+        window: 32,
+        min_wait_ns: FRAME_NS,
+        max_wait_ns: MAX_WAIT,
+        target: None,
+    )
+    let mut p = result.unwrap(playout.new(with_target))
+    let mut plain = result.unwrap(playout.new(without_target))
+    let mut d = Script(steps: list.new())
+    let mut d_plain = Script(steps: list.new())
+    let mut pcm = hum(0, false)
+    let mut heard_speech: List[u64] = list.new()
+    let codec = scripted(FRAME)
+
+    assert(playout.held(p) == 0)
+    // Startup to target depth 2 (40 ms).
+    assert(admit(mut p, 0, speech(0, 0), 0) == Queued)
+    assert(admit(mut plain, 0, speech(0, 0), 0) == Queued)
+    assert(playout.held(p) == 1)
+    assert(admit(mut p, 0, speech(1, 1), FRAME_NS) == Queued)
+    assert(admit(mut plain, 0, speech(1, 1), FRAME_NS) == Queued)
+    assert(playout.held(p) == 2)
+    for k in 2u64 .. 6 {
+        let now = k * FRAME_NS
+        assert(admit(mut p, 0, speech(k, k), now) == Queued)
+        assert(admit(mut plain, 0, speech(k, k), now) == Queued)
+        let f = option.unwrap(playout.play(mut p, mut d, codec, now, mut pcm)?)
+        let _ = option.unwrap(playout.play(mut plain, mut d_plain, codec, now, mut pcm)?)
+        assert(f.source == Received)
+        list.push(mut heard_speech, f.sequence - sequence(0))
+        assert(playout.held(p) == 2)
+    }
+
+    // 120 ms delivery stall: queue drains to 0 while consumer keeps polling.
+    for step in 0u64 .. 5 {
+        let now = (6 + step) * FRAME_NS
+        let got = playout.play(mut p, mut d, codec, now, mut pcm)?
+        let _ = playout.play(mut plain, mut d_plain, codec, now, mut pcm)?
+        if step < 2 {
+            let f = option.unwrap(got)
+            assert(f.source == Received)
+            list.push(mut heard_speech, f.sequence - sequence(0))
+        } else {
+            assert(got == None)
+            assert(playout.held(p) == 0)
+        }
+    }
+
+    // Burst of 7 speech packets (6..12) arrives at t = 220 ms; held jumps to 6 after play.
+    let burst_ns = 11 * FRAME_NS
+    for k in 6u64 .. 13 {
+        assert(admit(mut p, 0, speech(k, k), burst_ns) == Queued)
+        assert(admit(mut plain, 0, speech(k, k), burst_ns) == Queued)
+    }
+    assert(playout.held(p) == 7)
+    let first_burst = option.unwrap(playout.play(mut p, mut d, codec, burst_ns, mut pcm)?)
+    let _ = option.unwrap(playout.play(mut plain, mut d_plain, codec, burst_ns, mut pcm)?)
+    assert(first_burst.source == Received && first_burst.sequence == sequence(6))
+    list.push(mut heard_speech, 6)
+    assert(playout.held(p) == 6 && playout.held(plain) == 6)
+
+    // Steady speech (13..33): depth stands at 6 through full observation windows, zero skips.
+    for k in 13u64 .. 34 {
+        let now = (k - 1) * FRAME_NS
+        assert(admit(mut p, 0, speech(k, k), now) == Queued)
+        assert(admit(mut plain, 0, speech(k, k), now) == Queued)
+        let f = option.unwrap(playout.play(mut p, mut d, codec, now, mut pcm)?)
+        let _ = option.unwrap(playout.play(mut plain, mut d_plain, codec, now, mut pcm)?)
+        assert(f.source == Received)
+        list.push(mut heard_speech, f.sequence - sequence(0))
+        assert(playout.held(p) == 6)
+        assert(playout.stats(p).skipped_silence == 0)
+    }
+
+    // Ten silent frames (34..43): remaining speech 28..33 plays first, then 4 silent frames skip.
+    let drift_before = playout.stats(p).drift_ppm
+    for k in 34u64 .. 44 {
+        let now = (k - 1) * FRAME_NS
+        assert(admit(mut p, 0, quiet(k, k), now) == Queued)
+        assert(admit(mut plain, 0, quiet(k, k), now) == Queued)
+        let f = option.unwrap(playout.play(mut p, mut d, codec, now, mut pcm)?)
+        let _ = option.unwrap(playout.play(mut plain, mut d_plain, codec, now, mut pcm)?)
+        if k < 40 {
+            assert(f.source == Received)
+            list.push(mut heard_speech, f.sequence - sequence(0))
+            assert(playout.held(p) == 6)
+        } else {
+            assert(f.source == Silence)
+        }
+        assert(playout.stats(p).drift_ppm == drift_before)
+    }
+    assert(playout.held(p) == 2)
+    assert(playout.held(plain) == 6)
+    assert(playout.stats(p).skipped_silence == 4)
+    assert(playout.stats(plain).skipped_silence == 0)
+
+    // Speech resumes (44..47) at target delay 40 ms (held == 2).
+    for k in 44u64 .. 48 {
+        let now = (k - 1) * FRAME_NS
+        assert(admit(mut p, 0, speech(k, k), now) == Queued)
+        let f = option.unwrap(playout.play(mut p, mut d, codec, now, mut pcm)?)
+        if k >= 46 {
+            assert(f.source == Received)
+            list.push(mut heard_speech, f.sequence - sequence(0))
+            // Speech 44 admitted at 43*FRAME_NS plays at 45*FRAME_NS (40 ms delay).
+            assert(now - (f.sequence - sequence(0) - 1) * FRAME_NS == 2 * FRAME_NS)
+        } else {
+            assert(f.source == Silence)
+        }
+        assert(playout.held(p) == 2)
+    }
+    // Drain final two speech frames 46, 47.
+    for drain in 0u64 .. 2 {
+        let now = (47 + drain) * FRAME_NS
+        let f = option.unwrap(playout.play(mut p, mut d, codec, now, mut pcm)?)
+        assert(f.source == Received)
+        list.push(mut heard_speech, f.sequence - sequence(0))
+    }
+    assert(playout.held(p) == 0)
+
+    // Every speech frame (0..33 and 44..47) was heard in exact order.
+    let mut expected_speech: List[u64] = list.new()
+    for k in 0u64 .. 34 {
+        list.push(mut expected_speech, k)
+    }
+    for k in 44u64 .. 48 {
+        list.push(mut expected_speech, k)
+    }
+    assert(heard_speech == expected_speech)
+
+    // Decoder saw one reset and every position 0..47 exactly once in order, skipped silence included.
+    assert(list.len(d.steps) == 49 && d.steps[0] == Reset)
+    for k in 0u64 .. 48 {
+        assert(d.steps[k + 1] == Decode(k))
+    }
+    let stats = playout.stats(p)
+    assert(stats.skipped_silence == 4 && stats.skipped == 0 && stats.missing == 0)
+
+    // A start-marked silence packet and a momentary burst shorter than window_ns are never skipped.
+    let mut p2 = result.unwrap(playout.new(with_target))
+    let mut d2 = Script(steps: list.new())
+    assert(admit(mut p2, 0, speech(0, 0), 0) == Queued)
+    let _ = option.unwrap(playout.play(mut p2, mut d2, codec, FRAME_NS, mut pcm)?)
+    // Momentary burst of 5 silent frames drained in < window_ns: must not skip.
+    for k in 1u64 .. 6 {
+        assert(admit(mut p2, 0, quiet(k, k), 2 * FRAME_NS) == Queued)
+    }
+    for step in 0u64 .. 5 {
+        let _ = option.unwrap(playout.play(mut p2, mut d2, codec, (2 + step) * FRAME_NS, mut pcm)?)
+    }
+    assert(playout.stats(p2).skipped_silence == 0)
+    // Standing surplus followed by a start-marked silence packet: start packet is never skipped.
+    let mut p3 = result.unwrap(playout.new(with_target))
+    let mut d3 = Script(steps: list.new())
+    for k in 0u64 .. 6 {
+        assert(admit(mut p3, 0, speech(k, k), 0) == Queued)
+    }
+    let _ = option.unwrap(playout.play(mut p3, mut d3, codec, MAX_WAIT, mut pcm)?)
+    for k in 6u64 .. 18 {
+        let now = MAX_WAIT + (k - 5) * FRAME_NS
+        assert(admit(mut p3, 0, speech(k, k), now) == Queued)
+        let _ = option.unwrap(playout.play(mut p3, mut d3, codec, now, mut pcm)?)
+    }
+    // Admit a start-marked silence packet after a pause, plus another silence packet after it.
+    let pause_start = Sent(position: 18, at: 30, start: true, silence: true)
+    let after_start = quiet(19, 31)
+    assert(admit(mut p3, 0, pause_start, MAX_WAIT + 13 * FRAME_NS) == Queued)
+    assert(admit(mut p3, 0, after_start, MAX_WAIT + 14 * FRAME_NS) == Queued)
+    // Play through speech 13..17 while admitting more silence so depth stays above target.
+    for step in 0u64 .. 5 {
+        let k = 20 + step
+        let now = MAX_WAIT + (15 + step) * FRAME_NS
+        assert(admit(mut p3, 0, quiet(k, 32 + step), now) == Queued)
+        let f = option.unwrap(playout.play(mut p3, mut d3, codec, now, mut pcm)?)
+        assert(f.source == Received)
+    }
+    // Position 18 is start+silence: must be played (not skipped), then 19 can be skipped on next call.
+    let start_frame = option.unwrap(
+        playout.play(mut p3, mut d3, codec, MAX_WAIT + 20 * FRAME_NS, mut pcm)?,
+    )
+    assert(start_frame.sequence == sequence(18) && start_frame.source == Silence)
+    assert(playout.stats(p3).skipped_silence == 0)
+    let after_skip = option.unwrap(
+        playout.play(mut p3, mut d3, codec, MAX_WAIT + 21 * FRAME_NS, mut pcm)?,
+    )
+    assert(after_skip.sequence == sequence(20) && after_skip.source == Silence)
+    assert(playout.stats(p3).skipped_silence == 1)
+    Ok(())
 }

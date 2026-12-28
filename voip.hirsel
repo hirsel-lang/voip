@@ -247,6 +247,7 @@ pub fn receiver(
         window: config.window,
         min_wait_ns: config.min_wait_us * 1000,
         max_wait_ns: config.max_wait_us * 1000,
+        target: None,
     ))
         ?=> refused
     Ok(Receiver(

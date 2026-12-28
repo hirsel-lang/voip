@@ -3,6 +3,13 @@ pub type Budget {
     recovery_ns: u64
 }
 
+/// Target queued depth in frames and the observation window, in nanoseconds,
+/// over which a standing surplus must persist before silent frames are skipped.
+pub type Target {
+    depth: u64,
+    window_ns: u64
+}
+
 /// Per epoch. Positive drift means the sender takes longer to deliver a sample.
 pub type Stats {
     drift_ppm: i64,
@@ -10,11 +17,20 @@ pub type Stats {
     late: u64,
     missing: u64,
     out_of_time: u64,
-    skipped: u64
+    skipped: u64,
+    skipped_silence: u64
 }
 
 fn empty_stats() -> Stats noalloc {
-    Stats(drift_ppm: 0, reordered: 0, late: 0, missing: 0, out_of_time: 0, skipped: 0)
+    Stats(
+        drift_ppm: 0,
+        reordered: 0,
+        late: 0,
+        missing: 0,
+        out_of_time: 0,
+        skipped: 0,
+        skipped_silence: 0,
+    )
 }
 
 pub fn stats(p: Playout) -> Stats noalloc {
@@ -64,6 +80,59 @@ fn estimate(mut p: Playout, frame: Frame) noalloc {
     p.stats.drift_ppm = order.max(-120000, order.min(120000, ratio - 1000000))
 }
 
+fn wait_frames(config: Config, wait_ns: u64) -> u64 noalloc {
+    if wait_ns == 0 {
+        return 0
+    }
+    let frame_ns = samples_to_ns(config.frame_samples, config.format.rate, 1000000000)
+    if frame_ns == 0 {
+        return END
+    }
+    (wait_ns - 1) / frame_ns + 1
+}
+
+fn target_min_floor(config: Config, target: Target) -> u64 noalloc {
+    order.max(target.depth, wait_frames(config, config.min_wait_ns))
+}
+
+fn target_floor(p: Playout, target: Target) -> u64 noalloc {
+    order.max(target.depth, wait_frames(p.config, p.wait_ns))
+}
+
+fn clear_surplus(mut p: Playout) noalloc {
+    p.surplus_since_ns = None
+    p.surplus_min = 0
+    p.surplus_budget = 0
+}
+
+fn observe_depth(mut p: Playout, now_ns: u64) noalloc {
+    let Some(target) = p.config.target else {
+        return
+    }
+    let depth = held(p)
+    let floor_min = target_min_floor(p.config, target)
+    if depth <= floor_min {
+        clear_surplus(mut p)
+        return
+    }
+    let floor = target_floor(p, target)
+    let available = int.saturating_sub(depth, floor)
+    if p.surplus_budget > available {
+        p.surplus_budget = available
+    }
+    let Some(since) = p.surplus_since_ns else {
+        p.surplus_since_ns = Some(now_ns)
+        p.surplus_min = depth
+        return
+    }
+    p.surplus_min = order.min(p.surplus_min, depth)
+    if int.saturating_sub(now_ns, since) >= target.window_ns {
+        p.surplus_budget = int.saturating_sub(p.surplus_min, floor)
+        p.surplus_since_ns = None
+        p.surplus_min = 0
+    }
+}
+
 /// After an output stall, skip the backlog in constant time. Only call this on
 /// a discontinuity. Reset decoder history once before decoding the newest packet.
 pub fn rejoin(mut p: Playout) -> u64 noalloc {
@@ -78,6 +147,7 @@ pub fn rejoin(mut p: Playout) -> u64 noalloc {
     p.settled = true
     p.remainder = 0
     p.anchor = p.latest
+    clear_surplus(mut p)
     skipped
 }
 

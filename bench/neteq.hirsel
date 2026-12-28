@@ -95,6 +95,7 @@ fn queue(rate: u64, frames: u64, size: u64) -> playout.Playout {
         window: 64,
         min_wait_ns: 0,
         max_wait_ns: 0,
+        target: None,
     )))
 }
 

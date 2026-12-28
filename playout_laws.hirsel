@@ -16,6 +16,7 @@ fn queue(window: u64) -> playout.Playout {
         window: window,
         min_wait_ns: MIN_WAIT,
         max_wait_ns: MAX_WAIT,
+        target: None,
     )))
 }
 
@@ -268,6 +269,7 @@ fn voip_codec_untrusted_payload_and_offset_fuzz(f: Foreign[opus.Opus]) -> Result
         window: 8,
         min_wait_ns: 0,
         max_wait_ns: 0,
+        target: None,
     )))
     let mut pcm_reg = hum(0, false)
     // 10ms packet (0x40), then 40ms packet (0x50), then hole + empty cover, then hole + 10ms cover,
@@ -405,6 +407,7 @@ fn voip_codec_untrusted_payload_and_offset_fuzz(f: Foreign[opus.Opus]) -> Result
             window: 16,
             min_wait_ns: 0,
             max_wait_ns: 40000000,
+            target: None,
         )))
         let mut pcm: Bytes = list.new()
         list.fill(mut pcm, FRAME * ch * 4, 0)

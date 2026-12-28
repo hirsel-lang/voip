@@ -11,7 +11,8 @@ pub type Config {
     packet_bytes: u64,
     window: u64,
     min_wait_ns: u64,
-    max_wait_ns: u64
+    max_wait_ns: u64,
+    target: Option[Target]
 }
 
 /// The caller extends wrapping wire counters before admission. Sequence counts packets
@@ -100,6 +101,9 @@ pub opaque type Playout {
     next: u64,
     highest: u64,
     played: Option[u64],
+    surplus_since_ns: Option[u64],
+    surplus_min: u64,
+    surplus_budget: u64,
     slots: List[Slot],
     packets: Bytes
 }
@@ -119,6 +123,11 @@ pub fn new(config: Config) -> Result[Playout, Refusal] {
         || config.window > MAX_WINDOW
         || config.min_wait_ns > config.max_wait_ns {
         return Error(Config)
+    }
+    if let Some(target) = config.target {
+        if target.window_ns == 0 {
+            return Error(Config)
+        }
     }
     let mut slots: List[Slot] = list.new()
     list.try_reserve(mut slots, config.window) ?=> |e| Capacity(e)
@@ -144,6 +153,9 @@ pub fn new(config: Config) -> Result[Playout, Refusal] {
         next: 0,
         highest: 0,
         played: None,
+        surplus_since_ns: None,
+        surplus_min: 0,
+        surplus_budget: 0,
         slots: take slots,
         packets: take packets,
     ))
@@ -161,6 +173,7 @@ fn begin(mut p: Playout, epoch: u64) noalloc {
     p.settled = false
     p.fresh = true
     p.played = None
+    clear_surplus(mut p)
 }
 
 /// Drop every held packet and start over at `epoch`. The decoder is reset before the next
@@ -181,6 +194,16 @@ pub fn now_ns(p: Playout) -> u64 noalloc {
 /// Current wait for a missing packet, in nanoseconds.
 pub fn wait_ns(p: Playout) -> u64 noalloc {
     p.wait_ns
+}
+
+/// Number of frame positions waiting from the next position through the highest
+/// admitted packet, including missing positions between them. Multiply by
+/// `frame_samples / rate` for the queued playout delay.
+pub fn held(p: Playout) -> u64 noalloc {
+    if !p.started || p.next > p.highest {
+        return 0
+    }
+    p.highest - p.next + 1
 }
 
 fn slot(p: Playout, position: u64) -> Slot noalloc {
@@ -369,19 +392,43 @@ pub fn admit(mut p: Playout, frame: Frame, packet: Bytes) -> Result[Admission, R
     Ok(Queued)
 }
 
+fn position_ready(p: Playout, position: u64, now_ns: u64) -> bool noalloc {
+    if position > p.highest {
+        return false
+    }
+    match slot(p, position) {
+        Held(_) => true,
+        Missing(since) => int.saturating_sub(now_ns, since) >= p.wait_ns,
+    }
+}
+
 /// Whether `play` has a frame at `now_ns`: the next packet is here, or the wait for it is over.
 pub fn ready(p: Playout, now_ns: u64) -> bool noalloc {
     if !p.started || p.next > p.highest {
         return false
     }
     let settled = p.settled
-        || p.highest + 1 - p.next >= p.config.window
+        || p.highest - p.next + 1 >= p.config.window
         || int.saturating_sub(now_ns, p.since_ns) >= p.wait_ns
-    settled
-        && match slot(p, p.next) {
-            Held(_) => true,
-            Missing(since) => int.saturating_sub(now_ns, since) >= p.wait_ns,
-        }
+    settled && position_ready(p, p.next, now_ns)
+}
+
+fn can_skip_silence(p: Playout, now_ns: u64) -> bool noalloc {
+    let Some(target) = p.config.target else {
+        return false
+    }
+    if !p.settled || p.fresh || p.surplus_budget == 0 {
+        return false
+    }
+    let floor = target_floor(p, target)
+    let depth = held(p)
+    if depth < 2 || depth - 2 < floor {
+        return false
+    }
+    let Held(packet) = slot(p, p.next) else {
+        return false
+    }
+    packet.silence && !packet.start && position_ready(p, p.next + 1, now_ns)
 }
 
 fn stored(p: Playout, position: u64, length: u64) -> View[Bytes] in p noalloc {
@@ -430,49 +477,14 @@ pub fn play_due[D, E](
     advance(mut p, mut decoder, codec, now_ns, budget, true, mut pcm)
 }
 
-fn advance[D, E](
+fn play_one[D, E](
     mut p: Playout,
     mut decoder: D,
     codec: Codec[D, E],
     now_ns: u64,
     budget: Budget,
-    due: bool,
     mut pcm: Bytes,
-) -> Result[Option[Played], Error[E]] {
-    if now_ns < p.now_ns {
-        return Error(Clock)
-    }
-    if list.len(pcm) != p.config.frame_samples * 4 * p.config.format.channels {
-        return Error(FrameSize)
-    }
-    p.now_ns = now_ns
-    if !ready(p, now_ns) {
-        if !due || !p.settled || p.next == END {
-            return Ok(None)
-        }
-        if p.next > p.highest {
-            let last = option.unwrap(p.played)
-            if last > END - p.config.frame_samples {
-                return Ok(None)
-            }
-            p.highest = p.next
-            let time = last + p.config.frame_samples
-            p.played = Some(time)
-            p.next += 1
-            p.stats.missing += 1
-            codec.conceal(mut decoder, mut pcm) ?=> |take e| Codec(e)
-            return Ok(Some(Played(
-                epoch: p.epoch,
-                sequence: p.highest,
-                time: time,
-                source: Concealed,
-            )))
-        }
-    }
-    if p.fresh {
-        codec.reset(mut decoder) ?=> |take e| Codec(e)
-        p.fresh = false
-    }
+) -> Result[Played, E] {
     let position = p.next
     p.settled = true
     p.next += 1
@@ -480,15 +492,14 @@ fn advance[D, E](
         Held(packet) => {
             p.played = Some(packet.time)
             let data = stored(p, position, packet.length)
-            let source: Source = match codec.decode(mut decoder, data, mut pcm)
-                ?=> |take e| Codec(e) {
+            let source: Source = match codec.decode(mut decoder, data, mut pcm)? {
                 Whole => if packet.silence {
                     Silence
                 } else {
                     Received
                 },
                 Damaged => {
-                    codec.conceal(mut decoder, mut pcm) ?=> |take e| Codec(e)
+                    codec.conceal(mut decoder, mut pcm)?
                     Concealed
                 },
             }
@@ -514,7 +525,7 @@ fn advance[D, E](
             }
             let recovery: Recovery = if eligible && fits {
                 let data = stored(p, at, cover.length)
-                codec.recover(mut decoder, data, back, mut pcm) ?=> |take e| Codec(e)
+                codec.recover(mut decoder, data, back, mut pcm)?
             } else {
                 Unavailable
             }
@@ -522,12 +533,84 @@ fn advance[D, E](
                 Recovered => Recovered,
                 Attempted => Attempted,
                 Unavailable => {
-                    codec.conceal(mut decoder, mut pcm) ?=> |take e| Codec(e)
+                    codec.conceal(mut decoder, mut pcm)?
                     Concealed
                 },
             }
             (time, source)
         },
     }
-    Ok(Some(Played(epoch: p.epoch, sequence: position, time: time, source: source)))
+    Ok(Played(epoch: p.epoch, sequence: position, time: time, source: source))
+}
+
+fn advance[D, E](
+    mut p: Playout,
+    mut decoder: D,
+    codec: Codec[D, E],
+    now_ns: u64,
+    budget: Budget,
+    due: bool,
+    mut pcm: Bytes,
+) -> Result[Option[Played], Error[E]] {
+    if now_ns < p.now_ns {
+        return Error(Clock)
+    }
+    if list.len(pcm) != p.config.frame_samples * 4 * p.config.format.channels {
+        return Error(FrameSize)
+    }
+    p.now_ns = now_ns
+    let ready_now = ready(p, now_ns)
+    if !ready_now {
+        if !due || !p.settled || p.next == END {
+            if held(p) == 0 {
+                clear_surplus(mut p)
+            }
+            return Ok(None)
+        }
+        if p.next > p.highest {
+            let last = option.unwrap(p.played)
+            if last > END - p.config.frame_samples {
+                clear_surplus(mut p)
+                return Ok(None)
+            }
+            p.highest = p.next
+            let time = last + p.config.frame_samples
+            p.played = Some(time)
+            p.next += 1
+            p.stats.missing += 1
+            clear_surplus(mut p)
+            codec.conceal(mut decoder, mut pcm) ?=> |take e| Codec(e)
+            return Ok(Some(Played(
+                epoch: p.epoch,
+                sequence: p.highest,
+                time: time,
+                source: Concealed,
+            )))
+        }
+    }
+    if p.fresh {
+        codec.reset(mut decoder) ?=> |take e| Codec(e)
+        p.fresh = false
+    }
+    if ready_now && can_skip_silence(p, now_ns) {
+        match play_one(mut p, mut decoder, codec, now_ns, budget, mut pcm) {
+            Ok(frame) => if frame.source == Silence {
+                p.stats.skipped_silence += 1
+                p.surplus_budget -= 1
+            } else {
+                observe_depth(mut p, now_ns)
+                return Ok(Some(frame))
+            },
+            Error(take e) => {
+                observe_depth(mut p, now_ns)
+                return Error(Codec(e))
+            },
+        }
+    }
+    let played = play_one(mut p, mut decoder, codec, now_ns, budget, mut pcm)
+    observe_depth(mut p, now_ns)
+    match played {
+        Ok(frame) => Ok(Some(frame)),
+        Error(take e) => Error(Codec(e)),
+    }
 }

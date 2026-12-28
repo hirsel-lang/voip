@@ -47,10 +47,27 @@ time. See the [Opus adapter](../voip.hirsel) for a complete caller.
 held the lost audio. `Concealed` is a guess from the audio before it.
 
 The wait for a missing packet follows the measured arrival variation, between
-`min_wait_ns` and `max_wait_ns`. `stats` reports forward clock drift in ppm,
-reordered admissions, late arrivals, missing packets, recovery attempts skipped
-for lack of time and positions skipped on rejoin. A late packet can refer to an
-already counted missing position. Avoid adding those counts together.
+`min_wait_ns` and `max_wait_ns`. `playout.held` returns the number of frame
+positions waiting from the next position through the highest admitted packet,
+including missing positions between them, so callers can compute queued playout
+delay directly.
+
+Setting `Config.target` to `Some(Target(depth, window_ns))` lets the queue
+return to `depth` queued frames after a delivery stall without resetting the
+decoder. It tracks the smallest post-play depth over each `window_ns` window and
+skips at most that standing surplus of sender-marked `silence` frames (never
+speech, missing positions, or `start` frames), at most one skipped frame per
+`play` call so per-call work stays bounded. Each skipped silent frame is decoded
+into the caller buffer and overwritten by the next ready frame, so every
+position still advances the decoder once. Skipping never drops below `depth` or
+`wait_ns` rounded up to whole frames, and does not affect drift estimation. Leave
+`target` as `None` to keep fixed one-for-one playout.
+
+`stats` reports forward clock drift in ppm, reordered admissions, late arrivals,
+missing packets, recovery attempts skipped for lack of time, positions skipped
+on rejoin (`skipped`) and silent frames skipped for target depth
+(`skipped_silence`). A late packet can refer to an already counted missing
+position. Avoid adding those counts together.
 
 ## Scheduling a producer
 

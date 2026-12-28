@@ -43,6 +43,7 @@ jobs:
         hirsel.ai/playout@1/laws/rejoin_discards_the_stalled_backlog_once
         hirsel.ai/playout@1/laws/silence_pauses_and_loss_are_told_apart
         hirsel.ai/playout@1/laws/state_machine_fuzz_matches_reference_model_and_accounting
+        hirsel.ai/playout@1/laws/target_depth_skips_silence_after_a_stall_without_dropping_speech
         hirsel.ai/playout@1/laws/wraparound_boundaries_and_clock_jumps_never_overflow_or_trap
         hirsel.ai/voip@1/laws/a_received_silence_packet_is_not_loss
         hirsel.ai/voip@1/laws/bounded_window_and_undrained_batch_refuse_without_consuming
@@ -56,7 +57,7 @@ jobs:
         hirsel.ai/voip@1/laws/tampering_cannot_poison_replay_or_playout
         hirsel.ai/voip@1/playout_laws/dtx_and_loss_match_the_reference_decoder
         hirsel.ai/voip@1/playout_laws/voip_codec_untrusted_payload_and_offset_fuzz
-      floors: '{". --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus":12,"playout":10,"opus_playout --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus":4}'
+      floors: '{". --grant Clock --grant Foreign=hirsel.ai/miniaudio@1/miniaudio/Audio --grant Foreign=hirsel.ai/opus_dnn@1/opus_dnn/Opus":12,"playout":11,"opus_playout --grant Foreign=hirsel.ai/opus_native@1/opus_native/Opus":4}'
       allow: '{".":"Foreign"}'
       setup: sudo apt-get install -y libpipewire-0.3-0t64
       checks: |-
