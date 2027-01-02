@@ -19,7 +19,7 @@ fn zeros(n: u64) -> Bytes {
 
 const FIXTURE_SHA256: String = "6f4061c17d9037d284cb5eaec9697d2fb28ce179658fc32ac19bfeca25489f8b"
 
-fn fixture(input: Stdin) -> Bytes waits {
+fn fixture(input: Stdin) -> Bytes {
     let mut raw: Bytes = list.with_capacity(LOOP * 2)
     let mut hasher = std.sha256.start()
     let mut buf: Bytes = list.with_capacity(65536)
@@ -99,7 +99,7 @@ fn queue(rate: u64, frames: u64, size: u64) -> playout.Playout {
     )))
 }
 
-fn neteq(clk: Clock, out: Stdout, source: Bytes, runtime_ms: u64, mode: String) waits {
+fn neteq(clk: Clock, out: Stdout, source: Bytes, runtime_ms: u64, mode: String) {
     let stress = mode == "10_Pl_10_Drift"
     let ppm = mode == "ppm"
     let bursts = mode == "bursts"
@@ -247,7 +247,7 @@ fn run_voice_matrix(
     out: Stdout,
     source: Bytes,
     expected_lookahead: Option[u64],
-) -> Option[u64] waits {
+) -> Option[u64] {
     let mut expected = expected_lookahead
     let modes = ["plain", "fec", "neural", "dred"]
     let speakers_list = [1u64, 6u64]
@@ -274,7 +274,7 @@ fn run_compare_matrix(
     out: Stdout,
     source: Bytes,
     expected_lookahead: Option[u64],
-) -> Option[u64] waits {
+) -> Option[u64] {
     let mut expected = expected_lookahead
     let (la1, sha_cp) = voice(tasks, loan, f, contained, clk, out, source, "contained-plain", 6)
     let (la2, sha_np) = voice(tasks, loan, f, contained, clk, out, source, "native-plain", 6)
@@ -301,7 +301,7 @@ pub fn main(
     out: Stdout,
     f: Foreign[opus.Opus],
     contained: Foreign[standard.Opus],
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let Some(mode) = args.get(argv, 0) else {
         return Error(Exit(status: 2))
     }

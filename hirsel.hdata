@@ -31,14 +31,13 @@ pkg_v1.Workspace(
                 Published(
                     package: "hirsel.ai/miniaudio",
                     major: 1,
-                    root: "sha256:ef3b6d91b45a6670a1b32ec2c2f48e8548d7d2e963e3bea1c1cc15c9f1e32dc3",
+                    root: "sha256:4eadbab153bc33b4156819b15b44ec92b223eab0b786d84a0bff41b92bd4a919",
                     locator: Git(
                         url: "https://github.com/hirsel-lang/miniaudio",
-                        rev: "76c72cb12fdb94290349d9ec34643227c47e5e5f",
+                        rev: "d66e6e72b28fc2ad01f73c01670a874f0bd63948",
                         reference: Some("refs/heads/main"),
-                        dir: None,
                     ),
-                    authority: [Foreign],
+                    authority: [Clock, Foreign],
                 ),
             ),
             (

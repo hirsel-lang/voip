@@ -744,13 +744,14 @@ fn hostile_arrivals_meet_playout_deadlines_in_bounded_memory(
 fn headless_capture_and_duplex_playout(
     audio: Foreign[miniaudio.Audio],
     clock: Clock,
-) -> Result[(), miniaudio.Error] waits {
+) -> Result[(), miniaudio.Error] {
     let s = stream(Stereo)
     let silence = pcm_buffer(s)
     let mut sentinel: Bytes = list.new()
     list.fill(mut sentinel, voip.pcm_bytes(s), 0xa5)
     let mut captured: Bytes = clone(sentinel)
-    let mut input = result.unwrap(capture.open(audio, s, SAMPLES, true))
+    let ctx = miniaudio.Context(audio: audio, clock: clock, registry: None)
+    let mut input = result.unwrap(capture.open(ctx, s, SAMPLES, true))
     let capture_deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 2000)
     while !result.unwrap(capture.pull(mut input, mut captured)) {
         assert(captured == sentinel)
@@ -758,7 +759,7 @@ fn headless_capture_and_duplex_playout(
         std.clock.sleep_ns(clock, 1000000)
     }
     assert(captured == silence)
-    let mut duplex = miniaudio.open_device(audio, Duplex, 2, SAMPLES, true)?
+    let mut duplex = miniaudio.open_device(ctx, Duplex, 2, SAMPLES, true)?
     let playback = signal(0, 440.0, 660.0, false)
     assert(miniaudio.push_playback(mut duplex, playback)? == SAMPLES)
     miniaudio.start_device(mut duplex)?
@@ -844,7 +845,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
     f: Foreign[opus.Opus],
     audio: Foreign[miniaudio.Audio],
     clock: Clock,
-) -> Result[(), voip.Error] waits {
+) -> Result[(), voip.Error] {
     let base = stream(Mono)
     let good_enc = voip.Encode(bitrate: 32000, packet_loss_percent: 10, fec: true, dred_frames: 0)
     let good_play = voip.Playout(
@@ -1850,26 +1851,27 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
         frame_samples: 360,
         packet_bytes: base.packet_bytes,
     )
+    let ctx = miniaudio.Context(audio: audio, clock: clock, registry: None)
     assert(
-        match capture.open(audio, bad_cap_s, 960, true) {
+        match capture.open(ctx, bad_cap_s, 960, true) {
             Error(Config) => true,
             Ok(..) | Error(capture.Config | capture.Capacity(..) | capture.Device(..)) => false,
         },
     )
     assert(
-        match capture.open(audio, base, 480, true) {
+        match capture.open(ctx, base, 480, true) {
             Error(Config) => true,
             Ok(..) | Error(capture.Config | capture.Capacity(..) | capture.Device(..)) => false,
         },
     )
     assert(
-        match capture.open(audio, base, 0x100000000, true) {
+        match capture.open(ctx, base, 0x100000000, true) {
             Error(Config) => true,
             Ok(..) | Error(capture.Config | capture.Capacity(..) | capture.Device(..)) => false,
         },
     )
     assert(
-        match capture.open(audio, base, 0x80000000, true) {
+        match capture.open(ctx, base, 0x80000000, true) {
             Error(Device(BadArg)) => true,
             Ok(..)
                 | Error(
@@ -1901,7 +1903,7 @@ fn config_framing_and_wire_boundary_fuzz_rejects_hostile_inputs(
             frame_samples: fs,
             packet_bytes: base.packet_bytes,
         )
-        let mut cap = result.unwrap(capture.open(audio, cs, fs * 2, true))
+        let mut cap = result.unwrap(capture.open(ctx, cs, fs * 2, true))
         let mut wrong_out: Bytes = list.new()
         list.fill(mut wrong_out, voip.pcm_bytes(cs) - 4, 0)
         assert(

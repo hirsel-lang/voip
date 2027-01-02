@@ -260,8 +260,8 @@ fn mix_block(ready: Bytes, speakers: u64, k: u64, mut mix: Bytes) noalloc {
 }
 
 fn mix_stream(
-    take job: (Clock, u64, u64, core.Reader[Samples], core.Reader[Samples]),
-) -> (Bytes, u64, u64, u64) waits {
+    take job: (Clock, u64, u64, core.Reader[Shared[Samples]], core.Reader[Shared[Samples]]),
+) -> (Bytes, u64, u64, u64) {
     let (clk, start, speakers, take even, take odd) = take job
     let mut mix = zeros(VOICE * BLOCKS * 4)
     let mut underruns = 0u64
@@ -300,7 +300,7 @@ fn voice(
     source: Bytes,
     mode: String,
     speakers: u64,
-) -> (u64, String) waits {
+) -> (u64, String) {
     let events = arrivals(speakers)
     let mut talkers: List[Talker] = list.new()
     let mut payload = 0u64
@@ -325,8 +325,8 @@ fn voice(
     let (
         take publisher,
         take reader,
-    ) = posted.new(shared.new(Samples(index: BLOCKS, pcm: list.new())))
-    let (take odd_tx, take odd) = posted.new(shared.new(Samples(index: BLOCKS, pcm: list.new())))
+    ) = posted.new(1, shared.new(Samples(index: BLOCKS, pcm: list.new())))
+    let (take odd_tx, take odd) = posted.new(1, shared.new(Samples(index: BLOCKS, pcm: list.new())))
     let mut decode: List[u64] = list.with_capacity(BLOCKS)
     let mut work: List[u64] = list.with_capacity(BLOCKS)
     let mut misses = 0u64
