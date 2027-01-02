@@ -505,39 +505,53 @@ fn play_one[D, E](
             }
             (packet.time, source)
         },
-        Missing(_) => {
-            let (at, cover) = option.unwrap(held_after(p, position))
-            // A marked restart puts any unsent pause AFTER the lost packets. Without
-            // that marker, work backwards from the first known sample after the gap.
-            let time = if cover.start {
-                option.unwrap(p.played) + p.config.frame_samples
-            } else {
-                cover.time - (at - position) * p.config.frame_samples
-            }
-            let back = cover.time - time
-            p.played = Some(time)
-            p.stats.missing += 1
-            let eligible = back <= codec.recovery_samples
-            let fits = now_ns <= budget.deadline_ns
-                && budget.recovery_ns <= budget.deadline_ns - now_ns
-            if eligible && !fits {
-                p.stats.out_of_time += 1
-            }
-            let recovery: Recovery = if eligible && fits {
-                let data = stored(p, at, cover.length)
-                codec.recover(mut decoder, data, back, mut pcm)?
-            } else {
-                Unavailable
-            }
-            let source: Source = match recovery {
-                Recovered => Recovered,
-                Attempted => Attempted,
-                Unavailable => {
-                    codec.conceal(mut decoder, mut pcm)?
-                    Concealed
-                },
-            }
-            (time, source)
+        Missing(_) => match held_after(p, position) {
+            Some((at, cover)) => {
+                // A marked restart puts any unsent pause AFTER the lost packets. Without
+                // that marker, work backwards from the first known sample after the gap.
+                let time = if cover.start {
+                    match p.played {
+                        Some(last) => last + p.config.frame_samples,
+                        None => cover.time - (at - position) * p.config.frame_samples,
+                    }
+                } else {
+                    cover.time - (at - position) * p.config.frame_samples
+                }
+                let back = cover.time - time
+                p.played = Some(time)
+                p.stats.missing += 1
+                let eligible = back <= codec.recovery_samples
+                let fits = now_ns <= budget.deadline_ns
+                    && budget.recovery_ns <= budget.deadline_ns - now_ns
+                if eligible && !fits {
+                    p.stats.out_of_time += 1
+                }
+                let recovery: Recovery = if eligible && fits {
+                    let data = stored(p, at, cover.length)
+                    codec.recover(mut decoder, data, back, mut pcm)?
+                } else {
+                    Unavailable
+                }
+                let source: Source = match recovery {
+                    Recovered => Recovered,
+                    Attempted => Attempted,
+                    Unavailable => {
+                        codec.conceal(mut decoder, mut pcm)?
+                        Concealed
+                    },
+                }
+                (time, source)
+            },
+            None => {
+                let time = match p.played {
+                    Some(last) => last + p.config.frame_samples,
+                    None => 0,
+                }
+                p.played = Some(time)
+                p.stats.missing += 1
+                codec.conceal(mut decoder, mut pcm)?
+                (time, Concealed)
+            },
         },
     }
     Ok(Played(epoch: p.epoch, sequence: position, time: time, source: source))
@@ -568,7 +582,10 @@ fn advance[D, E](
             return Ok(None)
         }
         if p.next > p.highest {
-            let last = option.unwrap(p.played)
+            let Some(last) = p.played else {
+                clear_surplus(mut p)
+                return Ok(None)
+            }
             if last > END - p.config.frame_samples {
                 clear_surplus(mut p)
                 return Ok(None)

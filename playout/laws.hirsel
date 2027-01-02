@@ -523,26 +523,15 @@ fn drift_changes_sign_without_cutting_the_final_sample() {
 
 const U64_MAX: u64 = 0xffffffffffffffff
 
-fn xorshift64(x: u64) -> u64 noalloc {
-    let mut v = if x == 0 {
-        0x9e3779b97f4a7c15
-    } else {
-        x
-    }
-    v = v ^ (v << 13)
-    v = v ^ (v >> 7)
-    v ^ (v << 17)
-}
-
 fn mix64(acc: u64, x: u64) -> u64 noalloc {
-    xorshift64(acc ^ x ^ 0x9e3779b97f4a7c15)
+    std.rand.derive(acc, x)
 }
 
 fn fill_bytes(mut buf: Bytes, n: u64, seed: u64) {
     list.clear(mut buf)
-    let mut s = xorshift64(seed ^ 0x517cc1b727220a95)
-    for _ in 0u64 .. n {
-        s = xorshift64(s)
+    let mut s = std.rand.derive(seed, 0)
+    for i in 0u64 .. n {
+        s = std.rand.derive(s, i + 1)
         list.push(mut buf, int.truncate(s >> 24))
     }
 }
@@ -1860,30 +1849,55 @@ fn run_fuzz_session(seed: u64, steps: u64) -> (u64, playout.Stats, u64) {
     (mix64(trace, probe.digest ^ played_in_epoch), playout.stats(p), session_skipped_silence)
 }
 
-/// Multi-thousand-step model-based state-machine fuzzing across configs, burst loss, reordering,
+/// Shrinking property-based model-checking across configs, burst loss, reordering,
 /// duplicates, late/out-of-window packets, DTX pauses, codec faults, rejoin, and epoch resets.
 @test
 fn state_machine_fuzz_matches_reference_model_and_accounting() {
+    let mut cfg = std.prop.config()
+    cfg.seed = 0x5019_57a7_0001u64
+    cfg.cases = 20
+    let gen = std.prop.pair(std.prop.u64_in(100, 10000), std.prop.u64_in(200, 450))
     let mut total_reordered = 0u64
     let mut total_late = 0u64
     let mut total_missing = 0u64
     let mut total_out_of_time = 0u64
     let mut total_skipped = 0u64
     let mut total_skipped_silence = 0u64
-    for seed in 0u64 .. 16 {
-        let (digest1, stats1, sil1) = run_fuzz_session(seed + 100, 450)
-        // Deterministic replay check on a subset of seeds.
-        if seed < 4 {
-            let (digest2, stats2, sil2) = run_fuzz_session(seed + 100, 450)
-            assert(digest1 == digest2)
-            assert(sil1 == sil2)
-            assert(stats1.drift_ppm == stats2.drift_ppm)
-            assert(stats1.reordered == stats2.reordered)
-            assert(stats1.late == stats2.late)
-            assert(stats1.missing == stats2.missing)
-            assert(stats1.out_of_time == stats2.out_of_time)
-            assert(stats1.skipped == stats2.skipped)
-            assert(stats1.skipped_silence == stats2.skipped_silence)
+    for idx in 0u64 .. cfg.cases {
+        let Some(((seed, steps), reg)) = std.prop.seeded(cfg, gen, idx) else {
+            continue
+        }
+        let (digest1, stats1, sil1) = run_fuzz_session(seed, steps)
+        if idx < 6 {
+            let (digest2, stats2, sil2) = run_fuzz_session(seed, steps)
+            let ok = digest1 == digest2
+                && sil1 == sil2
+                && stats1.drift_ppm == stats2.drift_ppm
+                && stats1.reordered == stats2.reordered
+                && stats1.late == stats2.late
+                && stats1.missing == stats2.missing
+                && stats1.out_of_time == stats2.out_of_time
+                && stats1.skipped == stats2.skipped
+                && stats1.skipped_silence == stats2.skipped_silence
+            if !ok {
+                let witness = std.prop.Witness(sample: reg, outcome: "non-deterministic replay")
+                let _ = std.prop.minimize(
+                    cfg,
+                    gen,
+                    witness,
+                    fn(args: (u64, u64), _ws: u64) -> Result[Option[String], String] {
+                        let (s, n) = args
+                        let (d1, st1, sl1) = run_fuzz_session(s, n)
+                        let (d2, st2, sl2) = run_fuzz_session(s, n)
+                        if d1 != d2 || sl1 != sl2 || st1.missing != st2.missing {
+                            Ok(Some("non-deterministic replay"))
+                        } else {
+                            Ok(None)
+                        }
+                    },
+                )
+                fail("non-deterministic playout replay")
+            }
         }
         total_reordered += stats1.reordered
         total_late += stats1.late
