@@ -18,8 +18,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-58019dfa
-      seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
+      seed: bootstrap-de549aea
+      seed-sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c
       paths: |-
         .
         playout
@@ -76,8 +76,8 @@ jobs:
           persist-credentials: false
       - uses: hirsel-lang/.github/.github/actions/setup-hirsel-direct@2539bbe784d09a2adb3938eebacefaf711d8a0f7
         with:
-          seed: bootstrap-58019dfa
-          sha256: 5172e5c6fa623b2b0c3398151f01283da62ae7fb5176a605c005c30e4ad72101
+          seed: bootstrap-de549aea
+          sha256: 925ad67b5ad6972f713602b9874e130838dc3529d9592b389b976b939a67f8a9
       - name: Run the voip laws
         run: |
           hirsel test . --all --locked --rerun -j 2 --test-timeout 300 --grant Clock \
